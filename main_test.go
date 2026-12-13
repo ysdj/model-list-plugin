@@ -19,7 +19,7 @@ import (
 func testLocations(t *testing.T) locations {
 	t.Helper()
 	root := t.TempDir()
-	return locations{Data: filepath.Join(root, "data"), Config: filepath.Join(root, "data", "config.json"), State: filepath.Join(root, "data", "state.json"), Lock: filepath.Join(root, "data", "sync.lock"), CodexConfig: filepath.Join(root, "codex", "config.toml"), CodexCatalog: filepath.Join(root, "codex", "catalog.json"), ClaudeSettings: filepath.Join(root, "claude", "settings.json")}
+	return locations{Data: filepath.Join(root, "data"), Config: filepath.Join(root, "data", "config.json"), State: filepath.Join(root, "data", "state.json"), Lock: filepath.Join(root, "data", "sync.lock"), CodexConfig: filepath.Join(root, "codex", "config.toml"), CodexCatalog: filepath.Join(root, "codex", "catalog.json"), ClaudeSettings: filepath.Join(root, "claude", "settings.json"), PiModels: filepath.Join(root, "pi", "models.json")}
 }
 
 func TestFirstHookEnablesEachHostAndRespectsDisable(t *testing.T) {
@@ -31,6 +31,7 @@ func TestFirstHookEnablesEachHostAndRespectsDisable(t *testing.T) {
 	t.Setenv("MODEL_LIST_PLUGIN_DATA", filepath.Join(root, "data"))
 	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "claude"))
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(root, "pi"))
 	if err := writeFile(filepath.Join(root, "codex", "config.toml"), []byte("model_provider = 'test'\n[model_providers.test]\nbase_url = '"+server.URL+"'\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +78,7 @@ func TestLegacyDisabledConfigurationStaysDisabled(t *testing.T) {
 	t.Setenv("MODEL_LIST_PLUGIN_DATA", filepath.Join(root, "data"))
 	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "claude"))
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(root, "pi"))
 	t.Setenv("CLAUDE_PLUGIN_DATA", "")
 	t.Setenv("PLUGIN_DATA", "")
 	loc, err := locationsFor()
@@ -106,6 +108,7 @@ func TestFreshConfiguredHostStartsOnFirstHook(t *testing.T) {
 	t.Setenv("MODEL_LIST_PLUGIN_DATA", filepath.Join(root, "data"))
 	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "claude"))
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(root, "pi"))
 	t.Setenv("CLAUDE_PLUGIN_DATA", "")
 	t.Setenv("PLUGIN_DATA", "")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -393,6 +396,7 @@ func TestHostEnableDisableAndFailure(t *testing.T) {
 	t.Setenv("MODEL_LIST_PLUGIN_DATA", filepath.Join(root, "data"))
 	t.Setenv("CODEX_HOME", filepath.Join(root, "codex"))
 	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, "claude"))
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(root, "pi"))
 	t.Setenv("CLAUDE_PLUGIN_DATA", "")
 	t.Setenv("PLUGIN_DATA", "")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -999,5 +1003,297 @@ func TestNormalizeDerivesWindowFromOutputCap(t *testing.T) {
 	}
 	if byID["none"] != 0 {
 		t.Errorf("a model with no numbers should stay at 0, got %d", byID["none"])
+	}
+}
+
+// TestPiProjectionWritesWhatPiReads covers the handoff: the endpoint publishes
+// an effort ladder, an effective window, an image limit and a generator.  The
+// entry must state the ladder key by key, the window pi can use, the image
+// input, and no generator; it must also keep the provider's baseUrl, api and
+// apiKey exactly as the user wrote them, and leave the file's other provider
+// and keys alone.
+func TestPiProjectionWritesWhatPiReads(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[
+			{"id":"space-model","context_window":500000,"max_context_window":500000,"effective_context_window_percent":95,
+			 "max_output_tokens":128000,"supported_efforts":["low","medium","high","xhigh","max"],
+			 "default_reasoning_level":"high","input_modalities":["text","image"],"max_images_per_message":4},
+			{"id":"plain-model","context_window":128000,"max_output_tokens":8192},
+			{"id":"image-gen","mode":"image_generation","conversation":false}
+		]}`))
+	}))
+	defer server.Close()
+	loc := testLocations(t)
+	original := `{"providers":{"yr":{"baseUrl":"` + server.URL + `","api":"openai-completions","apiKey":"gateway-key","modelOverrides":{"old-model":{"contextWindow":64000}}},"other":{"baseUrl":"https://other.example.test","api":"anthropic-messages","apiKey":"$OTHER_KEY"}}}`
+	if err := writeFile(loc.PiModels, []byte(original)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_PROVIDER", "yr")
+	cfg := defaultConfig()
+	cfg.Targets = targets{Pi: true}
+	cfg.Enabled = true
+	saved := state{}
+	count, err := syncModels(cfg, loc, &saved, "pi")
+	if err != nil || count != 2 {
+		t.Fatalf("count=%d error=%v", count, err)
+	}
+	var root map[string]any
+	if err := readJSON(loc.PiModels, &root); err != nil {
+		t.Fatal(err)
+	}
+	providers := root["providers"].(map[string]any)
+	yr := providers["yr"].(map[string]any)
+	if yr["baseUrl"] != server.URL || yr["api"] != "openai-completions" || yr["apiKey"] != "gateway-key" {
+		t.Fatalf("provider fields changed: %+v", yr)
+	}
+	if yr["modelOverrides"] == nil {
+		t.Fatal("the user's modelOverrides were dropped")
+	}
+	if providers["other"] == nil {
+		t.Fatal("another provider was dropped")
+	}
+	entries := yr["models"].([]any)
+	if len(entries) != 2 {
+		t.Fatalf("generator was kept: %+v", entries)
+	}
+	byID := map[string]map[string]any{}
+	for _, item := range entries {
+		entry := item.(map[string]any)
+		byID[entry["id"].(string)] = entry
+	}
+	if byID["space-model"] == nil {
+		t.Fatalf("space-model was dropped: %+v", entries)
+	}
+	space := byID["space-model"]
+	if space["id"] != "space-model" || space["contextWindow"] != float64(475000) || space["maxTokens"] != float64(128000) {
+		t.Fatalf("window was not projected: %+v", space)
+	}
+	if space["reasoning"] != true {
+		t.Fatalf("reasoning lost: %+v", space)
+	}
+	thinking := space["thinkingLevelMap"].(map[string]any)
+	if thinking["low"] != "low" || thinking["xhigh"] != "xhigh" || thinking["minimal"] != nil || thinking["off"] != nil {
+		t.Fatalf("thinking map = %+v", thinking)
+	}
+	_ = thinking
+	inputs := space["input"].([]any)
+	if len(inputs) != 2 || inputs[1] != "image" {
+		t.Fatalf("image input lost: %+v", inputs)
+	}
+	if space["inputLimits"] == nil {
+		t.Fatalf("image limit lost: %+v", space)
+	}
+	compat, _ := space["compat"].(map[string]any)
+	if compat["supportsReasoningEffort"] != true {
+		t.Fatalf("compat does not state reasoning_effort: %+v", space)
+	}
+	plain := byID["plain-model"]
+	if plain["reasoning"] != false {
+		t.Fatalf("a model without efforts must not claim reasoning: %+v", plain)
+	}
+	if _, stated := plain["thinkingLevelMap"]; stated {
+		t.Fatalf("a model without efforts must keep pi's defaults: %+v", plain)
+	}
+}
+
+// TestPiProjectionPreservesUserPrices covers the merge: a rate the user wrote
+// for a model must survive a later sync, and a model with no entry starts at
+// zero instead of inheriting another model's price.
+func TestPiProjectionPreservesUserPrices(t *testing.T) {
+	entries := piModelEntries([]model{{ID: "priced", Window: 128000}}, "openai-completions", map[string]json.RawMessage{
+		"priced": rawJSON(object{"cost": object{"input": 3.0, "output": 15.0, "cacheRead": 0.3, "cacheWrite": 3.75}, "label": "paid"}),
+	})
+	entry := asObject(entries[0])
+	cost := asObject(entry["cost"])
+	if cost["input"] != 3.0 || cost["output"] != 15.0 || cost["cacheWrite"] != 3.75 || entry["label"] != "paid" {
+		t.Fatalf("the user's entry was not kept: %+v", entry)
+	}
+	fresh := asObject(piModelEntries([]model{{ID: "fresh"}}, "openai-completions", nil)[0])
+	if asObject(fresh["cost"])["input"] != 0.0 {
+		t.Fatalf("a new model should start at zero: %+v", fresh)
+	}
+}
+
+// TestPiAnthropicLadderIsTheSubsetItCanCarry keeps pi from offering an effort
+// the Anthropic Messages API cannot express.
+func TestPiAnthropicLadderIsTheSubsetItCanCarry(t *testing.T) {
+	entries := piModelEntries([]model{{ID: "claude-x", Window: 1000000, Efforts: []string{"minimal", "low", "medium", "high", "xhigh", "max"}}}, "anthropic-messages", nil)
+	thinking := asObject(asObject(entries[0])["thinkingLevelMap"])
+	if thinking["minimal"] != nil || thinking["xhigh"] != nil || thinking["max"] != "max" {
+		t.Fatalf("anthropic ladder = %+v", thinking)
+	}
+}
+
+// TestPiDisablePutsTheUsersFileBack covers the takeover boundary: the plugin
+// replaces one provider's models list and must leave everything else intact
+// when the target is turned off, including keys it never wrote.
+func TestPiDisablePutsTheUsersFileBack(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"remote","context_window":128000}]}`))
+	}))
+	defer server.Close()
+	loc := testLocations(t)
+	original := `{"providers":{"yr":{"baseUrl":"` + server.URL + `","api":"openai-completions","apiKey":"gateway-key","models":[{"id":"handwritten","contextWindow":64000}]}}}`
+	if err := writeFile(loc.PiModels, []byte(original)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_PROVIDER", "yr")
+	cfg := defaultConfig()
+	cfg.Targets = targets{Pi: true}
+	cfg.Enabled = true
+	saved := state{}
+	if _, err := syncModels(cfg, loc, &saved, "pi"); err != nil {
+		t.Fatal(err)
+	}
+	if err := disable(cfg, loc, &saved); err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := readJSON(loc.PiModels, &root); err != nil {
+		t.Fatal(err)
+	}
+	yr := root["providers"].(map[string]any)["yr"].(map[string]any)
+	models := yr["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["id"] != "handwritten" {
+		t.Fatalf("the handwritten list did not come back: %+v", models)
+	}
+}
+
+// TestPiProviderSourceAndKey covers reading the endpoint and key from the
+// client's own files: a $NAME reference is resolved from the environment, a
+// leading !command is not run by a hook, and a key pi stores through /login is
+// offered when models.json has none.
+func TestPiProviderSourceAndKey(t *testing.T) {
+	loc := testLocations(t)
+	t.Setenv("PI_PROVIDER", "")
+	t.Setenv("EXAMPLE_PI_KEY", "env-key")
+	if err := writeFile(loc.PiModels, []byte(`{"providers":{"aaa_login":{"baseUrl":"https://login.example.test"},"gw":{"baseUrl":"https://gw.example.test/v1","api":"openai-responses","apiKey":"$EXAMPLE_PI_KEY"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(filepath.Dir(loc.PiModels), "auth.json"), map[string]any{"aaa_login": map[string]string{"type": "api_key", "key": "stored-key"}}); err != nil {
+		t.Fatal(err)
+	}
+	// The sorted first provider is the one without a key in the file; the
+	// stored credential is what pi would present for it.
+	p, key, err := resolveProvider(loc, "pi")
+	if err != nil || p.BaseURL != "https://login.example.test" || key != "stored-key" {
+		t.Fatalf("stored credential: %+v %q %v", p, key, err)
+	}
+	t.Setenv("PI_PROVIDER", "gw")
+	p, key, err = resolveProvider(loc, "pi")
+	if err != nil || p.BaseURL != "https://gw.example.test/v1" || key != "env-key" || p.authMode() != "bearer" {
+		t.Fatalf("environment key: %+v %q %v", p, key, err)
+	}
+	if err := writeFile(loc.PiModels, []byte(`{"providers":{"gw":{"baseUrl":"https://gw.example.test/v1","apiKey":"!security find-generic-password"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PI_PROVIDER", "gw")
+	if _, _, err := resolveProvider(loc, "pi"); err == nil || !strings.Contains(err.Error(), "no key") {
+		t.Fatalf("a command key must be reported, not run: %v", err)
+	}
+}
+
+// TestPiFileWithCommentsAndTrailingCommas keeps the reader as permissive as
+// pi's own: models.json is documented to accept both.
+func TestPiFileWithCommentsAndTrailingCommas(t *testing.T) {
+	loc := testLocations(t)
+	t.Setenv("PI_PROVIDER", "gw")
+	if err := writeFile(loc.PiModels, []byte(`{
+  // the gateway this session uses
+  "providers": {
+    "gw": {"baseUrl": "https://gw.example.test", "apiKey": "k", "api": "openai-completions",},
+  },
+}`)); err != nil {
+		t.Fatal(err)
+	}
+	p, key, err := resolveProvider(loc, "pi")
+	if err != nil || p.BaseURL != "https://gw.example.test" || key != "k" {
+		t.Fatalf("jsonc: %+v %q %v", p, key, err)
+	}
+}
+
+// TestPiSyncCreatesTheProviderFromTheSessionsOwnFiles covers the takeover a
+// gateway installs: the provider entry does not exist yet, so it is created
+// from the credential pi stored, and disabled again when the target is off.
+func TestPiSyncCreatesTheProviderFromTheSessionsOwnFiles(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"remote","context_window":500000}]}`))
+	}))
+	defer server.Close()
+	loc := testLocations(t)
+	t.Setenv("PI_PROVIDER", "gateway")
+	if err := writeJSON(loc.PiModels, map[string]any{"providers": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(filepath.Dir(loc.PiModels), "auth.json"), map[string]any{"gateway": map[string]string{"type": "api_key", "key": "stored-key"}}); err != nil {
+		t.Fatal(err)
+	}
+	// The base URL is the one pi pairs the stored credential with.
+	if err := writeFile(loc.PiModels, []byte(`{"providers":{"gateway":{"baseUrl":"`+server.URL+`"}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaultConfig()
+	cfg.Targets = targets{Pi: true}
+	cfg.Enabled = true
+	saved := state{}
+	if _, err := syncModels(cfg, loc, &saved, "pi"); err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := readJSON(loc.PiModels, &root); err != nil {
+		t.Fatal(err)
+	}
+	entry := root["providers"].(map[string]any)["gateway"].(map[string]any)
+	if entry["api"] != "openai-completions" {
+		t.Fatalf("provider protocol was not stated: %+v", entry)
+	}
+	if _, written := entry["apiKey"]; written {
+		t.Fatalf("a key pi stores in auth.json must not be copied into models.json: %+v", entry)
+	}
+	if len(entry["models"].([]any)) != 1 {
+		t.Fatalf("models missing: %+v", entry)
+	}
+}
+
+// TestPiForceSyncsATargetThatWasNeverEnabled covers `sync --host pi --force`
+// on a fresh install: the target is off, and forcing is what runs it anyway.
+// The config must not record the target as enabled, because forcing is not the
+// command that turns one on.
+func TestPiForceSyncsATargetThatWasNeverEnabled(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"remote","context_window":128000}]}`))
+	}))
+	defer server.Close()
+	root := t.TempDir()
+	t.Setenv("MODEL_LIST_PLUGIN_DATA", filepath.Join(root, "data"))
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(root, "pi"))
+	t.Setenv("PI_PROVIDER", "gateway")
+	if err := writeFile(filepath.Join(root, "pi", "models.json"), []byte(`{"providers":{"gateway":{"baseUrl":"`+server.URL+`","api":"openai-completions","apiKey":"k","models":[]}}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := run([]string{"sync", "--host", "pi", "--force"}); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := locationsFor()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(loc.Config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Targets.Pi {
+		t.Fatalf("forcing recorded the target as enabled: %+v", cfg.Targets)
+	}
+	var document struct {
+		Providers map[string]struct {
+			Models []any `json:"models"`
+		} `json:"providers"`
+	}
+	if err := readJSON(loc.PiModels, &document); err != nil {
+		t.Fatal(err)
+	}
+	if len(document.Providers["gateway"].Models) != 1 {
+		t.Fatalf("the models list was not written: %+v", document.Providers["gateway"])
 	}
 }

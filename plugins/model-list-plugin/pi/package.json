@@ -1,0 +1,23 @@
+{
+  "name": "model-list-plugin",
+  "version": "0.3.3",
+  "description": "Synchronize a remote OpenAI or Anthropic compatible model list into pi, Codex and Claude Code.",
+  "type": "module",
+  "keywords": [
+    "pi-package"
+  ],
+  "homepage": "https://github.com/ysdj/model-list-plugin",
+  "repository": "https://github.com/ysdj/model-list-plugin",
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "./extensions/model-list-plugin.ts"
+    ],
+    "skills": [
+      "./skills"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  }
+}

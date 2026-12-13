@@ -48,6 +48,65 @@ printf '{"type":"control_request","request_id":"c","request":{"subtype":"get_con
 different situation than the app's.  `modelUsage.contextWindow` in `-p` output
 is a different number and did not track this fix; do not use it as evidence.
 
+## Two client states, two statements
+
+**Rule.** The plugin's effect is stated per state, and neither state implies
+the other.
+
+- **Installed and enabled (Claude target on).** The plugin owns
+  `~/.claude/settings.json`: `modelPicker` names each route and
+  `modelSettings.<id>.autoCompactWindow` states its window, so a published
+  `500000`, `262144` or `200000` reaches a session as written.
+- **Not installed, or its Claude target disabled.** The client knows only two
+  windows: `200000` for an id it does not recognise, and 1M for the `[1m]`
+  spelling.  A window the gateway publishes for any other size does not take
+  effect, and Young Router's card must say that instead of implying the plugin
+  is optional polish.
+
+**Who reads the file.** Claude Code and Claude Desktop's Code mode run the same
+CLI against the same config directory (`~/.claude` unless `CLAUDE_CONFIG_DIR`
+is set), so one projection serves both, and the card names both.  Claude
+Desktop's main chat is not part of this: its profile carries a default window
+and a 1M flag only, and a static `inferenceModels` list holding non-Anthropic
+ids is dropped at launch (measured on 7.37095.0).  Do not describe the plugin
+as fixing the main chat.
+
+## The pi target writes pi's own file, not one of ours
+
+**Symptom.** A pi session lists the gateway's models with stale windows and no
+image input, or a second provider in `models.json` loses its `modelOverrides`.
+
+**Cause.** pi reads `models.json` (`$PI_CODING_AGENT_DIR` or `~/.pi/agent`), and
+that one file holds every provider the user configured.  A projection that
+owned the file, or wrote model entries without merging, would take the other
+providers and the user's own fields with it.
+
+**Rule.** Repair one provider entry per sync, named by `PI_PROVIDER` (the
+variable a pi session exports and a hook inherits), else the first provider in
+the file.  Replace `models` only; leave `baseUrl`, `api`, `apiKey`, every other
+provider, `modelOverrides`, `$schema`, and any entry field the projection does
+not state.  A key that pi stores through `/login` stays in `auth.json`; do not
+copy it into `models.json`.  Read the file as pi does (JSONC: `//` comments and
+trailing commas), and write it back as strict JSON with `$schema` only when the
+file had none.
+
+**Why the thinking map is written key by key.** pi reads `thinkingLevelMap`
+per level: a string is sent, `null` hides the level, and a missing key keeps
+pi's default.  A gateway reporting `low, high, max` therefore needs `null` on
+`off`, `minimal`, `medium` and `xhigh`, or `/thinking` keeps offering a medium
+the gateway never accepted.  `openai-completions` also needs
+`compat.supportsReasoningEffort: true`: pi detects that field from public
+hostnames and would otherwise never send an effort to a custom gateway.
+
+**Which provider a session runs on.** `PI_PROVIDER` is exported by pi for the
+session and read by the hook, so the list written is the one the user is using.
+`PI_MODEL` names the model, not the provider; do not use it for this.
+
+**Verification without a session.**
+`PI_CODING_AGENT_DIR=<dir> PI_PROVIDER=<id> bin/model-list-plugin sync --host pi`
+then `PI_CODING_AGENT_DIR=<dir> pi --list-models` shows the windows, output caps,
+thinking availability and image support the file states.
+
 ## Windows and the desktop app
 
 - A process started from the Bash tool is killed by the tool's process-tree
@@ -91,10 +150,12 @@ architectures.
 
 ## Version bumps
 
-Three files carry the version and a release must move all of them:
+Four files carry the version and a release must move all of them:
 `store.go` (`const version`), `plugins/model-list-plugin/.claude-plugin/plugin.json`,
-and `plugins/model-list-plugin/.codex-plugin/plugin.json`.  The Codex one is easy
-to miss because it lives in its own hidden directory.
+`plugins/model-list-plugin/.codex-plugin/plugin.json`, and
+`plugins/model-list-plugin/pi/package.json`.  The Codex one is easy to miss
+because it lives in its own hidden directory, and the pi package's version is
+what a `pi install` pinned to a tag reports.
 
 ## Scratch paths and tools
 

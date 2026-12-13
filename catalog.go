@@ -76,7 +76,11 @@ type model struct {
 	// remaining clue for a model that would otherwise borrow 200000.
 	MaxOutput       int
 	Efforts, Inputs []string
-	NonChat         bool
+	// InputLimits are the provider's stated hard limits on images per message
+	// and per request.  They only describe the endpoint; pi stores them as
+	// model input limits so it can trim history before a request.
+	InputLimits map[string]any
+	NonChat     bool
 }
 
 var efforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
@@ -165,6 +169,48 @@ func validID(id string) bool {
 	return id != "" && !strings.ContainsFunc(id, unicode.IsControl)
 }
 
+// inputLimits collects the image limits a listing may state.  Endpoints spell
+// them several ways, so the known shapes are read and only the fields that are
+// stated are kept; an endpoint that states nothing gets no limits at all rather
+// than limits pi invented.
+func inputLimits(row object) map[string]any {
+	limits := asObject(row["input_limits"])
+	if limits == nil {
+		limits = asObject(row["inputLimits"])
+	}
+	images := asObject(limits["images"])
+	if images == nil {
+		images = asObject(row["image_limits"])
+	}
+	perMessage := intField(images, "max_per_message", "maxPerMessage")
+	if perMessage == 0 {
+		perMessage = intField(row, "max_images_per_message", "maxImagesPerMessage", "max_images", "maxImages")
+	}
+	perRequest := intField(images, "max_per_request", "maxPerRequest")
+	if perRequest == 0 {
+		perRequest = intField(row, "max_images_per_request", "maxImagesPerRequest", "max_images", "maxImages")
+	}
+	maxRequestBytes := intField(limits, "max_request_bytes", "maxRequestBytes")
+	if perMessage == 0 && perRequest == 0 && maxRequestBytes == 0 {
+		return nil
+	}
+	result := map[string]any{}
+	imageLimits := map[string]any{}
+	if perMessage > 0 {
+		imageLimits["maxPerMessage"] = perMessage
+	}
+	if perRequest > 0 {
+		imageLimits["maxPerRequest"] = max(perMessage, perRequest)
+	}
+	if len(imageLimits) > 0 {
+		result["images"] = imageLimits
+	}
+	if maxRequestBytes > 0 {
+		result["maxRequestBytes"] = maxRequestBytes
+	}
+	return result
+}
+
 func modelID(row object) string {
 	return field(row, "id", "model", "slug", "model_id", "modelId", "public_name", "publicName", "name")
 }
@@ -246,6 +292,9 @@ func (m *model) read(row object) {
 			if percent := intField(p, "effective_context_window_percent", "effectiveContextWindowPercent"); percent <= 100 {
 				m.EffectivePercent = percent
 			}
+		}
+		if m.InputLimits == nil {
+			m.InputLimits = inputLimits(p)
 		}
 		reasoning := asObject(p["reasoning"])
 		if m.DefaultEffort == "" {

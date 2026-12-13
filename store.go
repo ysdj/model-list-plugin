@@ -14,12 +14,40 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-const version = "0.3.2"
+const version = "0.3.3"
 const pluginName = "model-list-plugin"
 
 type targets struct {
 	Codex  bool `json:"codex"`
 	Claude bool `json:"claude"`
+	Pi     bool `json:"pi"`
+}
+
+var targetNames = []string{"codex", "claude", "pi"}
+
+// targetEnabled reports the target's own switch.  It lets the sync, the status
+// and the hooks ask one question in one place when a target joins the list.
+func (t targets) enabled(host string) bool {
+	switch host {
+	case "codex":
+		return t.Codex
+	case "claude":
+		return t.Claude
+	case "pi":
+		return t.Pi
+	}
+	return false
+}
+
+func (t *targets) set(host string, value bool) {
+	switch host {
+	case "codex":
+		t.Codex = value
+	case "claude":
+		t.Claude = value
+	case "pi":
+		t.Pi = value
+	}
 }
 
 type config struct {
@@ -30,7 +58,10 @@ type config struct {
 }
 
 func defaultConfig() config {
-	return config{Targets: targets{true, true}, InitializedTargets: map[string]bool{}, SyncIntervalSeconds: 60}
+	// The pi target starts off: a pi session's own hook turns it on the first
+	// time it runs, the same way the other two clients do.  Codex and Claude keep
+	// their default so an install with no hook yet still syncs them.
+	return config{Targets: targets{Codex: true, Claude: true}, InitializedTargets: map[string]bool{}, SyncIntervalSeconds: 60}
 }
 
 type codexState struct {
@@ -47,6 +78,16 @@ type managedState struct {
 	ClaudeLastPicker   json.RawMessage            `json:"claudeLastPicker,omitempty"`
 	ClaudeLastSettings map[string]json.RawMessage `json:"claudeLastSettings,omitempty"`
 	ClaudeHadSettings  *bool                      `json:"claudeHadSettings,omitempty"`
+	// The pi file belongs to the user, so the plugin states what it wrote and
+	// what the file held before: everything it did not write is kept when the
+	// file is repaired or the target is turned off.
+
+	PiSnapshot     map[string]json.RawMessage `json:"piSnapshot,omitempty"`
+	PiLastModels   json.RawMessage            `json:"piLastModels,omitempty"`
+	PiLastModelIds []string                   `json:"piLastModelIds,omitempty"`
+	PiLastBaseUrl  string                     `json:"piLastBaseUrl,omitempty"`
+	PiLastApi      string                     `json:"piLastApi,omitempty"`
+	PiHadFile      *bool                      `json:"piHadFile,omitempty"`
 }
 
 type state struct {
@@ -65,6 +106,9 @@ type state struct {
 
 type locations struct {
 	Data, Config, State, Lock, CodexConfig, CodexCatalog, ClaudeSettings string
+	// PiModels is pi's models.json, which the pi target adds and repairs; the
+	// plugin never takes the file over, because pi keeps its credentials there.
+	PiModels string
 }
 
 func locationsFor() (locations, error) {
@@ -85,6 +129,7 @@ func locationsFor() (locations, error) {
 	}
 	codexHome := first(os.Getenv("CODEX_HOME"), filepath.Join(home, ".codex"))
 	claudeHome := first(os.Getenv("CLAUDE_CONFIG_DIR"), filepath.Join(home, ".claude"))
+	piHome := first(os.Getenv("PI_CODING_AGENT_DIR"), filepath.Join(home, ".pi", "agent"))
 	return locations{
 		Data:           data,
 		Config:         first(os.Getenv("MODEL_LIST_PLUGIN_CONFIG"), filepath.Join(data, "config.json")),
@@ -93,6 +138,7 @@ func locationsFor() (locations, error) {
 		CodexConfig:    filepath.Join(codexHome, "config.toml"),
 		CodexCatalog:   filepath.Join(codexHome, pluginName+"-catalog.json"),
 		ClaudeSettings: first(os.Getenv("MODEL_LIST_PLUGIN_CLAUDE_SETTINGS"), filepath.Join(claudeHome, "settings.json")),
+		PiModels:       first(os.Getenv("MODEL_LIST_PLUGIN_PI_MODELS"), filepath.Join(piHome, "models.json")),
 	}, nil
 }
 
@@ -144,7 +190,7 @@ func loadConfig(path string) (config, error) {
 			return value, fmt.Errorf("invalid JSON in %s: %w", path, err)
 		}
 		if _, exists := fields["initializedTargets"]; !exists {
-			value.InitializedTargets = map[string]bool{"codex": true, "claude": true}
+			value.InitializedTargets = map[string]bool{"codex": true, "claude": true, "pi": false}
 		}
 	}
 	if value.SyncIntervalSeconds < 0 {
@@ -345,6 +391,8 @@ func resolveProvider(loc locations, host string) (provider, string, error) {
 	switch host {
 	case "codex":
 		return codexProvider(loc.CodexConfig)
+	case "pi":
+		return piProvider(loc.PiModels)
 	case "claude":
 		var settings struct {
 			Env map[string]string `json:"env"`
@@ -400,6 +448,196 @@ func resolveProvider(loc locations, host string) (provider, string, error) {
 		result.AuthMode = primary.Mode
 		return result, primary.Value, nil
 	default:
-		return provider{}, "", errors.New("host must be codex or claude")
+		return provider{}, "", errors.New("host must be codex, claude or pi")
 	}
+}
+
+// piDefaultProvider is the provider id whose models a pi session shows first
+// when the file does not name a default.  The first entry does not: models.json
+// is a map, so an unset default would otherwise be whichever provider sorted
+// last when the file was written.
+const piDefaultProvider = "pi"
+
+// piProvider reads the endpoint and key from pi's own models.json: the plugin
+// adds and repairs a provider entry there rather than keeping a second copy of
+// the key.  A key pi stores through /login lives in auth.json instead, and is
+// read here the same way pi reads it.
+type piProviderEntry struct {
+	BaseURL string `json:"baseUrl"`
+	API     string `json:"api"`
+	APIKey  string `json:"apiKey"`
+}
+
+type piModelsFile struct {
+	Providers map[string]piProviderEntry `json:"providers"`
+}
+
+func piProvider(path string) (provider, string, error) {
+	document, err := readPiDocument(path)
+	if err != nil {
+		return provider{}, "", err
+	}
+	providerID := piEntryID(document)
+	entry := document.Providers[providerID]
+	result := provider{BaseURL: strings.TrimSpace(entry.BaseURL), Kind: "openai", AuthMode: "bearer"}
+	if strings.Contains(strings.ToLower(entry.API), "anthropic") {
+		result.Kind, result.AuthMode = "anthropic", "x-api-key"
+	}
+	if resolved, resolveErr := piConfigValue(entry.APIKey); resolveErr == nil {
+		result.Credentials = appendCredential(result.Credentials, credential{resolved, result.AuthMode})
+	}
+	// A session runs with PI_PROVIDER naming its endpoint; that key belongs to
+	// this endpoint too, but only when the session names the same URL.
+	if strings.TrimSpace(os.Getenv("PI_PROVIDER")) == providerID {
+		result.Credentials = appendCredential(result.Credentials, credential{first(os.Getenv("OPENAI_API_KEY")), "bearer"})
+		result.Credentials = appendCredential(result.Credentials, credential{first(os.Getenv("ANTHROPIC_API_KEY")), "x-api-key"})
+	}
+	// pi's /login stores the key outside models.json.  It is offered after the
+	// file's own key, so a key the user wrote there stays the one presented.
+	result.Credentials = appendCredential(result.Credentials, credential{piStoredKey(path, providerID), result.AuthMode})
+	if result.BaseURL == "" {
+		return result, "", fmt.Errorf("pi provider %q has no baseUrl in %s", providerID, path)
+	}
+	if len(result.Credentials) == 0 {
+		return result, "", fmt.Errorf("no key for pi provider %q; write one in models.json or sign in with pi's /login", providerID)
+	}
+	return result, result.Credentials[0].Value, nil
+}
+
+// piEntryID names the provider a session runs on, from the parsed file alone.
+func piEntryID(document piModelsFile) string {
+	if id := strings.TrimSpace(os.Getenv("PI_PROVIDER")); id != "" {
+		return id
+	}
+	ids := make([]string, 0, len(document.Providers))
+	for id := range document.Providers {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	if len(ids) > 0 {
+		return ids[0]
+	}
+	return piDefaultProvider
+}
+
+// readPiDocument parses models.json the way pi does: comments and trailing
+// commas are accepted, and an absent file is an empty document.
+func readPiDocument(path string) (piModelsFile, error) {
+	document := piModelsFile{}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return document, nil
+	}
+	if err != nil {
+		return document, errors.New("could not read pi models.json")
+	}
+	if err := json.Unmarshal([]byte(stripJSONComments(string(data))), &document); err != nil {
+		return document, errors.New("pi models.json is not valid JSON")
+	}
+	return document, nil
+}
+
+// piConfigValue resolves the two forms models.json accepts that a hook must
+// handle itself: a literal key and a $NAME environment reference.  A leading
+// !command is executed by pi at request time and is not run from here.
+func piConfigValue(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", errors.New("empty")
+	}
+	if strings.HasPrefix(value, "$$") || strings.HasPrefix(value, "$!") {
+		return strings.TrimPrefix(value[1:], ""), nil
+	}
+	if strings.HasPrefix(value, "!") {
+		return "", errors.New("command key")
+	}
+	if strings.HasPrefix(value, "$") {
+		name := strings.TrimSuffix(strings.TrimPrefix(value, "${"), "}")
+		name = strings.TrimPrefix(name, "$")
+		if name == "" {
+			return "", errors.New("empty environment reference")
+		}
+		return strings.TrimSpace(os.Getenv(name)), nil
+	}
+	return value, nil
+}
+
+// piStoredKey reads the api_key credential pi's /login writes for one provider.
+func piStoredKey(path, providerID string) string {
+	var auth map[string]struct {
+		Type string `json:"type"`
+		Key  string `json:"key"`
+	}
+	if err := readJSON(filepath.Join(filepath.Dir(path), "auth.json"), &auth); err != nil {
+		return ""
+	}
+	entry := auth[providerID]
+	if entry.Type != "" && entry.Type != "api_key" {
+		return ""
+	}
+	return strings.TrimSpace(entry.Key)
+}
+
+// stripJSONComments removes // comments and trailing commas so models.json,
+// which pi documents as accepting both, is read exactly as pi reads it.  A //
+// inside a string is kept; the scanner tracks strings so a URL in a key is not
+// mistaken for a comment.
+func stripJSONComments(input string) string {
+	var b strings.Builder
+	inString, escaped := false, false
+	for i := 0; i < len(input); i++ {
+		c := input[i]
+		if inString {
+			b.WriteByte(c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		if c == '"' {
+			inString = true
+			b.WriteByte(c)
+			continue
+		}
+		if c == '/' && i+1 < len(input) && input[i+1] == '/' {
+			for i < len(input) && input[i] != '\n' {
+				i++
+			}
+			if i < len(input) {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		b.WriteByte(c)
+	}
+	out := b.String()
+	for {
+		next := removeTrailingComma(out)
+		if next == out {
+			return out
+		}
+		out = next
+	}
+}
+
+// removeTrailingComma drops a comma that is immediately followed by a closing
+// brace or bracket, ignoring whitespace and the comma's own line.
+func removeTrailingComma(input string) string {
+	for i := 0; i < len(input); i++ {
+		if input[i] != ',' {
+			continue
+		}
+		j := i + 1
+		for j < len(input) && (input[j] == ' ' || input[j] == '\t' || input[j] == '\r' || input[j] == '\n') {
+			j++
+		}
+		if j < len(input) && (input[j] == '}' || input[j] == ']') {
+			return input[:i] + input[i+1:]
+		}
+	}
+	return input
 }

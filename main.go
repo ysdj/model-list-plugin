@@ -51,7 +51,7 @@ func rollback(files []snapshot) error {
 }
 
 func transaction(loc locations, action func() error) error {
-	files, err := snapshots(loc.CodexConfig, loc.CodexCatalog, loc.ClaudeSettings, loc.State, loc.Config)
+	files, err := snapshots(loc.CodexConfig, loc.CodexCatalog, loc.ClaudeSettings, loc.PiModels, loc.State, loc.Config)
 	if err != nil {
 		return err
 	}
@@ -69,17 +69,21 @@ func syncModels(cfg config, loc locations, saved *state, host string) (int, erro
 	defer cancel()
 	modelsByHost := make(map[string][]model)
 	var public *publicCache
-	for _, target := range []struct {
-		name    string
-		enabled bool
-	}{{"codex", cfg.Targets.Codex}, {"claude", cfg.Targets.Claude}} {
-		if !target.enabled || (host != "" && host != target.name) {
+	for _, name := range targetNames {
+		if !cfg.Targets.enabled(name) || (host != "" && host != name) {
 			continue
 		}
-		p, key, err := resolveProvider(loc, target.name)
+		p, key, err := resolveProvider(loc, name)
 		var models []model
 		if err == nil {
 			models, err = fetchCatalog(ctx, p, key)
+		}
+		if err == nil && name == "pi" && slices.ContainsFunc(models, func(m model) bool { return m.Inputs == nil || m.Efforts == nil }) {
+			if public == nil {
+				loaded := loadPublicContexts(ctx, loc.Data)
+				public = &loaded
+			}
+			models = fillPiCapabilities(models, *public)
 		}
 		if err == nil && slices.ContainsFunc(models, func(m model) bool { return m.Window == 0 }) {
 			if public == nil {
@@ -92,35 +96,40 @@ func syncModels(cfg config, loc locations, saved *state, host string) (int, erro
 			}
 		}
 		if err != nil {
-			setLastError(saved, target.name, err.Error())
+			setLastError(saved, name, err.Error())
 			if saveErr := writeJSON(loc.State, saved); saveErr != nil {
 				return 0, errors.Join(err, saveErr)
 			}
 			return 0, err
 		}
-		modelsByHost[target.name] = models
+		modelsByHost[name] = models
 	}
 	models := modelsByHost["codex"]
 	if models == nil {
 		models = modelsByHost["claude"]
 	}
+	if models == nil {
+		models = modelsByHost["pi"]
+	}
 	if err := transaction(loc, func() error {
-		doCodex := cfg.Targets.Codex && (host == "" || host == "codex")
-		doClaude := cfg.Targets.Claude && (host == "" || host == "claude")
-		synced := make([]string, 0, 2)
-		if doCodex {
-			synced = append(synced, "codex")
+		synced := make([]string, 0, len(targetNames))
+		for _, name := range targetNames {
+			if cfg.Targets.enabled(name) && (host == "" || host == name) {
+				synced = append(synced, name)
+			}
 		}
-		if doClaude {
-			synced = append(synced, "claude")
-		}
-		if doCodex {
+		if cfg.Targets.Codex && (host == "" || host == "codex") {
 			if err := applyCodex(modelsByHost["codex"], loc, &saved.Managed); err != nil {
 				return err
 			}
 		}
-		if doClaude {
+		if cfg.Targets.Claude && (host == "" || host == "claude") {
 			if err := applyClaude(modelsByHost["claude"], loc, &saved.Managed); err != nil {
+				return err
+			}
+		}
+		if cfg.Targets.Pi && (host == "" || host == "pi") {
+			if err := applyPi(modelsByHost["pi"], loc, &saved.Managed); err != nil {
 				return err
 			}
 		}
@@ -128,11 +137,8 @@ func syncModels(cfg config, loc locations, saved *state, host string) (int, erro
 		if saved.LastSyncAtByTarget == nil {
 			saved.LastSyncAtByTarget = map[string]string{}
 		}
-		if doCodex {
-			saved.LastSyncAtByTarget["codex"] = now
-		}
-		if doClaude {
-			saved.LastSyncAtByTarget["claude"] = now
+		for _, name := range synced {
+			saved.LastSyncAtByTarget[name] = now
 		}
 		saved.LastSyncAt, saved.Version = now, version
 		clearLastError(saved, synced...)
@@ -147,8 +153,8 @@ func syncModels(cfg config, loc locations, saved *state, host string) (int, erro
 			if host != "" {
 				setLastError(&old, host, err.Error())
 			} else {
-				for _, name := range []string{"codex", "claude"} {
-					if (name == "codex" && cfg.Targets.Codex) || (name == "claude" && cfg.Targets.Claude) {
+				for _, name := range targetNames {
+					if cfg.Targets.enabled(name) {
 						setLastError(&old, name, err.Error())
 					}
 				}
@@ -185,8 +191,11 @@ func disable(cfg config, loc locations, saved *state) error {
 		if err := restoreClaude(loc, &saved.Managed); err != nil {
 			return err
 		}
+		if err := restorePi(loc, &saved.Managed); err != nil {
+			return err
+		}
 		cfg.Enabled = false
-		cfg.InitializedTargets = map[string]bool{"codex": true, "claude": true}
+		cfg.InitializedTargets = map[string]bool{"codex": true, "claude": true, "pi": true}
 		saved.LastErrorByHost = nil
 		if err := writeJSON(loc.State, saved); err != nil {
 			return err
@@ -208,7 +217,7 @@ func status(cfg config, loc locations, saved state, host string) object {
 		return u.String()
 	}
 	sources := object{}
-	for _, name := range []string{"codex", "claude"} {
+	for _, name := range targetNames {
 		if host != "" && host != name {
 			continue
 		}
@@ -224,7 +233,7 @@ func status(cfg config, loc locations, saved state, host string) object {
 		"sources":             sources,
 		"lastSyncAt":          saved.LastSyncAt, "lastSyncAtByTarget": saved.LastSyncAtByTarget, "lastErrorByHost": saved.LastErrorByHost, "modelCount": len(saved.ModelIDs), "modelIds": saved.ModelIDs,
 		"lastUpdateCheckAtByHost": saved.LastUpdateCheckAtByHost, "lastUpdateErrorByHost": saved.LastUpdateErrorByHost,
-		"paths": object{"config": loc.Config, "dataRoot": loc.Data, "codexCatalog": loc.CodexCatalog, "codexConfig": loc.CodexConfig, "claudeSettings": loc.ClaudeSettings}}
+		"paths": object{"config": loc.Config, "dataRoot": loc.Data, "codexCatalog": loc.CodexCatalog, "codexConfig": loc.CodexConfig, "claudeSettings": loc.ClaudeSettings, "piModels": loc.PiModels}}
 }
 
 func parseArgs(args []string) (string, map[string]string, error) {
@@ -399,7 +408,7 @@ func updateHost(host string) error {
 	case "claude":
 		commands = [][]string{{"plugin", "marketplace", "update", pluginName}, {"plugin", "update", pluginName + "@" + pluginName}}
 	default:
-		return errors.New("host must be codex or claude")
+		return targetError()
 	}
 	for _, args := range commands {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -468,13 +477,23 @@ func printJSON(value any) {
 	fmt.Println(string(output))
 }
 
+// validHost reports whether one of the plugin's targets was named.  One check
+// for every command keeps a new target from being accepted in one place and
+// rejected in another.
+func validHost(host string, allowEmpty bool) bool {
+	if host == "" {
+		return allowEmpty
+	}
+	return slices.Contains(targetNames, host)
+}
+
 func run(args []string) error {
 	command, options, err := parseArgs(args)
 	if err != nil {
 		return err
 	}
 	if command == "help" || options["help"] == "true" {
-		fmt.Printf("model-list-plugin %s\nCommands: install enable disable sync status update uninstall hook\nOptions: --host codex|claude --force --defer\n", version)
+		fmt.Printf("model-list-plugin %s\nCommands: install enable disable sync status update uninstall hook\nOptions: --host codex|claude|pi --force --defer\n", version)
 		return nil
 	}
 	for option := range options {
@@ -557,14 +576,14 @@ func run(args []string) error {
 		printJSON(status(cfg, loc, saved, options["host"]))
 	case "status":
 		host := options["host"]
-		if host != "" && host != "codex" && host != "claude" {
-			return errors.New("host must be codex or claude")
+		if !validHost(host, true) {
+			return targetError()
 		}
 		printJSON(status(cfg, loc, saved, host))
 	case "enable":
 		host := options["host"]
-		if host != "" && host != "codex" && host != "claude" {
-			return errors.New("host must be codex or claude")
+		if !validHost(host, true) {
+			return targetError()
 		}
 		if host != "" {
 			if cfg.InitializedTargets == nil {
@@ -574,11 +593,7 @@ func run(args []string) error {
 			if !cfg.Enabled {
 				cfg.Targets = targets{}
 			}
-			if host == "codex" {
-				cfg.Targets.Codex = true
-			} else {
-				cfg.Targets.Claude = true
-			}
+			cfg.Targets.set(host, true)
 		}
 		cfg.Enabled = true
 		if options["defer"] == "true" {
@@ -604,26 +619,30 @@ func run(args []string) error {
 	case "disable":
 		host := options["host"]
 		if host != "" {
-			if host != "codex" && host != "claude" {
-				return errors.New("host must be codex or claude")
+			if !validHost(host, false) {
+				return targetError()
 			}
 			if cfg.InitializedTargets == nil {
 				cfg.InitializedTargets = make(map[string]bool)
 			}
 			cfg.InitializedTargets[host] = true
 			if err := transaction(loc, func() error {
-				if host == "codex" {
+				switch host {
+				case "codex":
 					if err := restoreCodex(loc, &saved.Managed); err != nil {
 						return err
 					}
-					cfg.Targets.Codex = false
-				} else {
+				case "claude":
 					if err := restoreClaude(loc, &saved.Managed); err != nil {
 						return err
 					}
-					cfg.Targets.Claude = false
+				case "pi":
+					if err := restorePi(loc, &saved.Managed); err != nil {
+						return err
+					}
 				}
-				cfg.Enabled = cfg.Targets.Codex || cfg.Targets.Claude
+				cfg.Targets.set(host, false)
+				cfg.Enabled = cfg.Targets.enabled("codex") || cfg.Targets.enabled("claude") || cfg.Targets.enabled("pi")
 				clearLastError(&saved, host)
 				if err := writeJSON(loc.State, saved); err != nil {
 					return err
@@ -644,8 +663,15 @@ func run(args []string) error {
 			return errors.New("plugin is disabled; use enable or sync --force")
 		}
 		host := options["host"]
-		if host != "" && host != "codex" && host != "claude" {
-			return errors.New("host must be codex or claude")
+		if !validHost(host, true) {
+			return targetError()
+		}
+		// --force means "sync even though the plugin is disabled".  A named
+		// target that has not been enabled yet is disabled in exactly that
+		// sense, so forcing it includes that target for this run; the config is
+		// left alone, because forcing is not the command that turns a target on.
+		if host != "" && !cfg.Targets.enabled(host) {
+			cfg.Targets.set(host, true)
 		}
 		count, err := syncModels(cfg, loc, &saved, host)
 		if err != nil {
@@ -665,8 +691,8 @@ func run(args []string) error {
 		printJSON(object{"uninstalled": true, "message": "Local configuration removed. Use the host plugin manager to remove the plugin."})
 	case "hook":
 		host := options["host"]
-		if host != "codex" && host != "claude" {
-			return errors.New("hook host must be codex or claude")
+		if !validHost(host, false) {
+			return targetError()
 		}
 		if !cfg.InitializedTargets[host] {
 			if !cfg.Enabled {
@@ -677,16 +703,12 @@ func run(args []string) error {
 			}
 			cfg.InitializedTargets[host] = true
 			cfg.Enabled = true
-			if host == "codex" {
-				cfg.Targets.Codex = true
-			} else {
-				cfg.Targets.Claude = true
-			}
+			cfg.Targets.set(host, true)
 			if err := writeJSON(loc.Config, cfg); err != nil {
 				return err
 			}
 		}
-		enabledTarget := (host == "codex" && cfg.Targets.Codex) || (host == "claude" && cfg.Targets.Claude)
+		enabledTarget := cfg.Targets.enabled(host)
 		if cfg.Enabled && enabledTarget && (options["force"] == "true" || due(saved.LastSyncAtByTarget[host], time.Duration(cfg.SyncIntervalSeconds)*time.Second)) {
 			_, _ = syncModels(cfg, loc, &saved, host)
 		}
@@ -722,4 +744,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "model-list-plugin:", err)
 		os.Exit(1)
 	}
+}
+
+// targetError names the valid targets once, so every command says the same
+// thing and a new target only has to be added to targetNames.
+func targetError() error {
+	return fmt.Errorf("host must be one of %s", strings.Join(targetNames, ", "))
 }
