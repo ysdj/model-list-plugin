@@ -373,9 +373,9 @@ func piProviders(root map[string]json.RawMessage) (map[string]json.RawMessage, e
 }
 
 // piProviderID is the provider a pi session runs on.  PI_PROVIDER names it and
-// a hook inherits it, so the projection writes the list of the provider the
-// user is actually using instead of overwriting another one.  Without it, the
-// first provider in the file is the choice, in a stable order.
+// the session's extension passes it down; otherwise the first provider with a
+// baseUrl is chosen.  An entry carrying only modelOverrides describes a
+// built-in provider, not an endpoint, so it cannot be a sync source.
 func piProviderID(providers map[string]json.RawMessage) string {
 	if id := strings.TrimSpace(os.Getenv("PI_PROVIDER")); id != "" {
 		return id
@@ -385,6 +385,12 @@ func piProviderID(providers map[string]json.RawMessage) string {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
+	for _, id := range ids {
+		var entry piProviderEntry
+		if json.Unmarshal(providers[id], &entry) == nil && strings.TrimSpace(entry.BaseURL) != "" {
+			return id
+		}
+	}
 	if len(ids) > 0 {
 		return ids[0]
 	}

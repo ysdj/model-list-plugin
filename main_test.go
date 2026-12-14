@@ -1255,6 +1255,45 @@ func TestPiSyncCreatesTheProviderFromTheSessionsOwnFiles(t *testing.T) {
 	}
 }
 
+// TestPiFallbackSkipsOverrideOnlyProviders covers a models.json where a
+// built-in provider's override entry sorts before the gateway.  Without
+// PI_PROVIDER, the first entry with a baseUrl is the only entry the plugin can
+// sync; choosing the override-only entry failed with "no baseUrl" even though
+// the gateway entry was right there.
+func TestPiFallbackSkipsOverrideOnlyProviders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"remote","context_window":500000,"effective_context_window_percent":95}]}`))
+	}))
+	defer server.Close()
+	loc := testLocations(t)
+	t.Setenv("PI_PROVIDER", "")
+	original := `{"providers":{"deepseek":{"modelOverrides":{"old":{"contextWindow":64000}}},"yr":{"baseUrl":"` + server.URL + `","api":"openai-completions","apiKey":"gateway-key"}}}`
+	if err := writeFile(loc.PiModels, []byte(original)); err != nil {
+		t.Fatal(err)
+	}
+	cfg := defaultConfig()
+	cfg.Targets = targets{Pi: true}
+	cfg.Enabled = true
+	saved := state{}
+	if _, err := syncModels(cfg, loc, &saved, "pi"); err != nil {
+		t.Fatal(err)
+	}
+	var root map[string]any
+	if err := readJSON(loc.PiModels, &root); err != nil {
+		t.Fatal(err)
+	}
+	providers := root["providers"].(map[string]any)
+	yr := providers["yr"].(map[string]any)
+	models := yr["models"].([]any)
+	if len(models) != 1 || models[0].(map[string]any)["contextWindow"] != float64(475000) {
+		t.Fatalf("the gateway entry was not repaired: %+v", models)
+	}
+	deepseek := providers["deepseek"].(map[string]any)
+	if _, written := deepseek["models"]; written {
+		t.Fatalf("an override-only provider must not receive a models list: %+v", deepseek)
+	}
+}
+
 // TestPiForceSyncsATargetThatWasNeverEnabled covers `sync --host pi --force`
 // on a fresh install: the target is off, and forcing is what runs it anyway.
 // The config must not record the target as enabled, because forcing is not the

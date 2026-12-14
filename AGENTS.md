@@ -81,14 +81,16 @@ that one file holds every provider the user configured.  A projection that
 owned the file, or wrote model entries without merging, would take the other
 providers and the user's own fields with it.
 
-**Rule.** Repair one provider entry per sync, named by `PI_PROVIDER` (the
-variable a pi session exports and a hook inherits), else the first provider in
-the file.  Replace `models` only; leave `baseUrl`, `api`, `apiKey`, every other
-provider, `modelOverrides`, `$schema`, and any entry field the projection does
-not state.  A key that pi stores through `/login` stays in `auth.json`; do not
-copy it into `models.json`.  Read the file as pi does (JSONC: `//` comments and
-trailing commas), and write it back as strict JSON with `$schema` only when the
-file had none.
+**Rule.** Repair one provider entry per sync, named by `PI_PROVIDER` when the
+caller knows it (the pi extension passes the session's `ctx.model.provider`),
+else the first provider that states a `baseUrl`.  An entry carrying only
+`modelOverrides` describes a built-in provider and has no endpoint to fetch
+from, so it cannot be the source.  Replace `models` only; leave `baseUrl`,
+`api`, `apiKey`, every other provider, `modelOverrides`, `$schema`, and any
+entry field the projection does not state.  A key that pi stores through
+`/login` stays in `auth.json`; do not copy it into `models.json`.  Read the
+file as pi does (JSONC: `//` comments and trailing commas), and write it back
+as strict JSON with `$schema` only when the file had none.
 
 **Why the thinking map is written key by key.** pi reads `thinkingLevelMap`
 per level: a string is sent, `null` hides the level, and a missing key keeps
@@ -98,9 +100,19 @@ the gateway never accepted.  `openai-completions` also needs
 `compat.supportsReasoningEffort: true`: pi detects that field from public
 hostnames and would otherwise never send an effort to a custom gateway.
 
-**Which provider a session runs on.** `PI_PROVIDER` is exported by pi for the
-session and read by the hook, so the list written is the one the user is using.
-`PI_MODEL` names the model, not the provider; do not use it for this.
+**Which provider a session runs on.** pi exposes `PI_PROVIDER` only to
+commands run through its shell tool, not to the pi process or to a hook an
+extension spawns.  The extension therefore passes `ctx.model.provider` in the
+hook's environment, and a bare CLI invocation falls back to the first provider
+with a `baseUrl`.  `PI_MODEL` names the model, not the provider; do not use it
+for this.
+
+**Refreshing the running session.** `ctx.modelRegistry.refresh()` reloads
+`models.json` but leaves the session's current `Model` object untouched,
+including its old `contextWindow`.  After a sync that changed the file, the
+extension re-reads the model from the registry and calls `pi.setModel(...)` so
+the footer and `/model` show the new window without a restart.  Without that,
+the thread keeps the window it started with even though the file is correct.
 
 **Verification without a session.**
 `PI_CODING_AGENT_DIR=<dir> PI_PROVIDER=<id> bin/model-list-plugin sync --host pi`

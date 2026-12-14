@@ -1,6 +1,6 @@
 {
   "name": "model-list-plugin",
-  "version": "0.3.3",
+  "version": "0.3.4",
   "description": "Synchronize a remote OpenAI or Anthropic compatible model list into pi, Codex and Claude Code.",
   "type": "module",
   "keywords": [

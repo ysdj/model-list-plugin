@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -18,6 +19,55 @@ const executable = join(pluginRoot, "bin", process.platform === "win32" ? "model
 const defaultIntervalSeconds = 60;
 
 type SyncOptions = { force?: boolean; startup?: boolean };
+
+type ActiveModel = NonNullable<ExtensionContext["model"]>;
+
+function expandHome(path: string): string {
+  if (path === "~") return homedir();
+  if (path.startsWith("~/") || path.startsWith("~\\")) return join(homedir(), path.slice(2));
+  return path;
+}
+
+/** The models.json this session's provider entry lives in. */
+function modelsPath(): string {
+  if (process.env.MODEL_LIST_PLUGIN_PI_MODELS) return expandHome(process.env.MODEL_LIST_PLUGIN_PI_MODELS);
+  const agentDir = process.env.PI_CODING_AGENT_DIR
+    ? expandHome(process.env.PI_CODING_AGENT_DIR)
+    : join(homedir(), ".pi", "agent");
+  return join(agentDir, "models.json");
+}
+
+/** A cheap change marker for the file the binary may have rewritten. */
+function fileStamp(path: string): string {
+  try {
+    const info = statSync(path);
+    return `${info.mtimeMs}:${info.size}`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * pi exposes PI_PROVIDER to commands run through its shell tool, not to the
+ * pi process or to a hook this extension spawns.  The session's current model
+ * is therefore the only reliable source for the provider the projection owns;
+ * without it the binary falls back to the first provider with a baseUrl, which
+ * is not necessarily the provider this session is using.
+ */
+function hookEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
+  const provider = ctx.model?.provider ?? process.env.PI_PROVIDER;
+  return provider ? { ...process.env, PI_PROVIDER: provider } : process.env;
+}
+
+function sameModel(a: ActiveModel, b: ActiveModel): boolean {
+  return (
+    a.contextWindow === b.contextWindow &&
+    a.maxTokens === b.maxTokens &&
+    a.reasoning === b.reasoning &&
+    JSON.stringify(a.input ?? null) === JSON.stringify(b.input ?? null) &&
+    JSON.stringify(a.thinkingLevelMap ?? null) === JSON.stringify(b.thinkingLevelMap ?? null)
+  );
+}
 
 /**
  * Run one hook pass.  The binary is silent on success and prints a JSON status
@@ -39,7 +89,7 @@ async function runHook(ctx: ExtensionContext, options: SyncOptions, lastError: {
   if (options.force) args.push("--force");
   if (options.startup) args.push("--startup");
   const result = await new Promise<{ code: number | null; stderr: string }>((done) => {
-    const child = spawn(executable, args, { stdio: ["ignore", "ignore", "pipe"] });
+    const child = spawn(executable, args, { stdio: ["ignore", "ignore", "pipe"], env: hookEnv(ctx) });
     let stderr = "";
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
@@ -58,9 +108,9 @@ async function runHook(ctx: ExtensionContext, options: SyncOptions, lastError: {
 }
 
 /** Run a user command and show the JSON status it prints. */
-function runCommand(args: string[]): Promise<{ code: number | null; output: string }> {
+function runCommand(args: string[], env: NodeJS.ProcessEnv): Promise<{ code: number | null; output: string }> {
   return new Promise((done) => {
-    const child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(executable, args, { stdio: ["ignore", "pipe", "pipe"], env });
     let output = "";
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
@@ -93,18 +143,30 @@ export default function (pi: ExtensionAPI) {
   // starts syncing without a separate enable step.
   const lastError = { message: "" };
 
-  pi.on("session_start", async (_event, ctx) => {
-    // A session's provider is what the projection should own; the binary reads
-    // the same variable, and passing it along keeps a start inside a session
-    // that named another provider from taking that provider over.
-    if (process.env.PI_PROVIDER && ctx.model?.provider && ctx.model.provider !== process.env.PI_PROVIDER) {
-      return;
+  // Refreshing the registry reloads models.json, but the session keeps the
+  // Model object it started with, including its old contextWindow.  Rebind the
+  // active model so the footer and /model show the window the file now states.
+  async function refreshModels(ctx: ExtensionContext): Promise<void> {
+    await ctx.modelRegistry.refresh({ allowNetwork: false }).catch(() => undefined);
+    const current = ctx.model;
+    if (!current) return;
+    const refreshed = ctx.modelRegistry.find(current.provider, current.id);
+    if (!refreshed || sameModel(current, refreshed)) return;
+    const level = ctx.thinkingLevel;
+    try {
+      const selected = await pi.setModel(refreshed);
+      // Selecting the same model to refresh its metadata must not silently
+      // reset a thinking level the user chose by hand.
+      if (selected && level && pi.getThinkingLevel() !== level) pi.setThinkingLevel(level);
+    } catch {
+      // An older pi may lack this API, and a provider without configured auth
+      // cannot be selected; the refreshed registry still serves new sessions.
     }
+  }
+
+  pi.on("session_start", async (_event, ctx) => {
     await runHook(ctx, { startup: true }, lastError);
-    // pi reads models.json when it lists models, so a list written after the
-    // picker was built is what the next /model shows.  Refresh when the binary
-    // says the file changed, which is the same file the registry reloads.
-    await ctx.modelRegistry.refresh().catch(() => undefined);
+    await refreshModels(ctx);
   });
 
   pi.on("before_agent_start", async (_event, ctx) => {
@@ -113,15 +175,19 @@ export default function (pi: ExtensionAPI) {
     // The binary owns the interval and its persisted timestamp; this hook only
     // has to run often enough that the binary can decide.  A zero interval
     // means "every prompt" and is left to the binary's own clock.
+    const path = modelsPath();
+    const before = fileStamp(path);
     await runHook(ctx, {}, lastError);
+    if (fileStamp(path) !== before) await refreshModels(ctx);
   });
 
   pi.registerCommand("model-list-plugin", {
     description: "Show the pi model-list-plugin status, or sync now",
     handler: async (args, ctx) => {
       const action = args.trim().split(/\s+/)[0] || "status";
+      const env = hookEnv(ctx);
       if (action === "status") {
-        const { output } = await runCommand(["status", "--host", "pi"]);
+        const { output } = await runCommand(["status", "--host", "pi"], env);
         ctx.ui.notify(modelCount(output), "info");
         return;
       }
@@ -129,17 +195,18 @@ export default function (pi: ExtensionAPI) {
         // enable syncs and records the target, which is what a user asking for
         // a sync wants to keep; `sync --force` alone would leave the hook to
         // enable it on the next session start anyway.
-        const { code, output } = await runCommand(["enable", "--host", "pi"]);
+        const { code, output } = await runCommand(["enable", "--host", "pi"], env);
         if (code !== 0) {
           ctx.ui.notify(`model-list-plugin: ${output.trim().split("\n").slice(-1)[0]}`, "warning");
           return;
         }
-        await ctx.modelRegistry.refresh().catch(() => undefined);
+        await refreshModels(ctx);
         ctx.ui.notify(`synced: ${modelCount(output)}`, "info");
         return;
       }
       if (action === "disable" || action === "enable") {
-        const { output } = await runCommand([action, "--host", "pi"]);
+        const { output } = await runCommand([action, "--host", "pi"], env);
+        await refreshModels(ctx);
         ctx.ui.notify(`${action}: ${modelCount(output)}`, "info");
         return;
       }

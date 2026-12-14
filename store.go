@@ -14,7 +14,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-const version = "0.3.3"
+const version = "0.3.4"
 const pluginName = "model-list-plugin"
 
 type targets struct {
@@ -505,6 +505,10 @@ func piProvider(path string) (provider, string, error) {
 }
 
 // piEntryID names the provider a session runs on, from the parsed file alone.
+// PI_PROVIDER names it when the session exports one.  Otherwise the first
+// provider that can serve as a source wins: an entry carrying only
+// modelOverrides describes a built-in provider and has no endpoint of its own,
+// so choosing it would fail even though another provider states a baseUrl.
 func piEntryID(document piModelsFile) string {
 	if id := strings.TrimSpace(os.Getenv("PI_PROVIDER")); id != "" {
 		return id
@@ -514,6 +518,11 @@ func piEntryID(document piModelsFile) string {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
+	for _, id := range ids {
+		if strings.TrimSpace(document.Providers[id].BaseURL) != "" {
+			return id
+		}
+	}
 	if len(ids) > 0 {
 		return ids[0]
 	}
