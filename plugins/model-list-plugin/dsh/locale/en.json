@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Model list sync",
+    "description": "Configure routes in Settings → Models. The host syncs their lists at startup and every 30 minutes by default. Retired models are removed; local names and compatibility settings stay. Disable in Plugins to keep the last list."
+  }
+}

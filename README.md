@@ -1,6 +1,8 @@
 # model-list-plugin
 
-Synchronize a remote OpenAI-compatible or Anthropic-compatible model list and its available metadata into pi, Codex and Claude Code. The plugin works with Young Router or another compatible provider.
+Synchronize a remote OpenAI-compatible or Anthropic-compatible model list and its available metadata into pi, Codex, Claude Code and DeepSeek Harness (DSH). The plugin works with Young Router or another compatible provider.
+
+将 OpenAI 或 Anthropic 兼容接口的模型列表与元数据同步到 pi、Codex、Claude Code 和 DeepSeek Harness（DSH），支持 Young Router 或其他兼容提供商。
 
 The plugin includes executables for macOS (Apple Silicon and Intel) and Windows x64. Installation uses the agent's plugin manager and needs no local Young Router, separate runtime, or background service.
 
@@ -19,7 +21,46 @@ pi install /path/to/model-list-plugin/plugins/model-list-plugin/pi   # or: pi in
 
 Start a new agent session. Codex may ask you to review and trust the plugin's hooks before it runs them. The first hook enables synchronization for that agent and discovers its provider. Young Router's install action also starts an immediate sync.
 
-## Model source
+## DeepSeek Harness (DSH) · 模型列表同步
+
+Install the standalone [DSH bundle](plugins/model-list-plugin/dsh/README.md) into `web`. Choose the local directory **or** the GitHub source. Keep a linked checkout in place. If migrating a temporary plugin, back it up and remove its `model-list-sync` insert first.
+
+将独立的 [DSH 组合包](plugins/model-list-plugin/dsh/README.md) 安装到 `web`。本地与 GitHub 来源**二选一**。本地链接安装后需保留源目录；迁移临时版时先备份并移除旧 `model-list-sync` 插入项。
+
+```sh
+dsh plugin --profile web add "$PWD/plugins/model-list-plugin/dsh"
+```
+
+Or from GitHub · 或从 GitHub 安装：
+
+```sh
+dsh plugin --profile web add github:ysdj/model-list-plugin#path:plugins/model-list-plugin/dsh
+```
+
+**Only `dsh-model-list-sync` writes DSH models.** It reads each eligible OpenAI Completions, Responses or Anthropic Messages route on startup, settings changes (60 s throttle), and every 30 minutes. It updates only `llm-pi-ai.providers.<route>.models` through Settings, keeping local names and `compat`. A failed or empty listing leaves that route alone. Below half the previous count, the entire batch is rejected. Use `replace: false` to keep unlisted rows.
+
+**只有 `dsh-model-list-sync` 写入 DSH 模型。** 启动时、模型设置变更后（60 秒节流）及每 30 分钟，插件读取各条符合条件的 OpenAI Completions、Responses 或 Anthropic Messages 路由。只经 Settings 更新 `llm-pi-ai.providers.<route>.models`，保留手改名称和 `compat`。失败或空列表保留该路由；任一路由不足原数一半则整轮不写。`replace: false` 可保留未列出的模型。
+
+### Optional Go CLI · 可选 Go 命令
+
+The Go `dsh` target is off by default, including on upgrades. `install` adds the package or adopts an existing installation. `enable` resumes and requests a pass; `--defer` resumes without waiting. `sync` waits up to 25 seconds for the running bundle. `disable` pauses it; `uninstall --host dsh` removes only this bundle. Both keep the last lists. No DSH hook, separate daemon or Go model projection is needed.
+
+Go 的 `dsh` 目标默认关闭，升级也不会自动打开。`install` 安装或接管已有包；`enable` 恢复并请求同步，配合 `--defer` 可不等同步；`sync` 等待运行中插件的回执，最长 25 秒。`disable` 暂停同步，`uninstall --host dsh` 仅卸载该包，二者均保留最后的列表。无需 DSH 钩子、独立守护进程或 Go 投影。
+
+```sh
+model-list-plugin install --host dsh
+model-list-plugin enable --host dsh
+model-list-plugin sync --host dsh
+model-list-plugin status --host dsh
+model-list-plugin disable --host dsh
+model-list-plugin uninstall --host dsh
+```
+
+`DSH_PROFILE` defaults to `web`; `DSH_HOME` defaults to `~/.dsh`. Set `MODEL_LIST_PLUGIN_DSH_BUNDLE` to an absolute local package path to override sibling `dsh/` or the GitHub fallback. See `sources.dsh.writer`, `writerBasis`, `runtime`, `lastPass`, `lastPassError` and `paths.dshStatus` in status. The profile switch in **Plugins** must also be on. A failed target returns an error without rolling back successful clients.
+
+`DSH_PROFILE` 默认 `web`，`DSH_HOME` 默认 `~/.dsh`。可用 `MODEL_LIST_PLUGIN_DSH_BUNDLE` 指定本地包绝对路径，优先于随附的 `dsh/` 和 GitHub 来源。状态中的 `sources.dsh.writer`、`writerBasis`、`runtime`、`lastPass`、`lastPassError` 和 `paths.dshStatus` 显示配置的写入方及其依据、未在线探测的运行状态、上轮结果和状态文件位置。**插件**页也必须启用该包。某个目标失败会报错，但不回滚其他已成功的客户端。
+
+## Model source (Codex, Claude Code and pi)
 
 Each sync reads the selected Codex provider from `config.toml`, the Claude Code gateway from `settings.json`, or the pi provider the session runs on from `models.json`. Change the API in the corresponding client configuration. In Young Router, turning off **Use Young Router API** opens the client's direct connection form. The form writes the client's settings. Earlier plugin source overrides are ignored.
 
@@ -66,7 +107,7 @@ Install the pi package and start a session. Its first hook enables the pi target
 
 The plugin does not write `settings.json`, and it does not touch pi's built-in providers: an entry under a built-in id is the user's and is repaired only when a session runs on that id.
 
-## Synchronization and updates
+## Synchronization and updates (Codex, Claude Code and pi)
 
 Hooks run on session start and prompt submission, with a default minimum interval of 60 seconds per agent. Changes are fetched on a later hook invocation. The host may require a new session to reload a changed catalog or plugin version.
 
@@ -76,6 +117,8 @@ The plugin asks the host plugin manager to check for and install updates once pe
 
 ```sh
 go test ./...
+go vet ./...
+npm --prefix plugins/model-list-plugin/dsh test
 claude plugin validate .
 claude plugin validate plugins/model-list-plugin
 ```

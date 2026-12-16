@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -51,7 +52,25 @@ func rollback(files []snapshot) error {
 }
 
 func transaction(loc locations, action func() error) error {
-	files, err := snapshots(loc.CodexConfig, loc.CodexCatalog, loc.ClaudeSettings, loc.PiModels, loc.State, loc.Config)
+	return targetTransaction(loc, "", action)
+}
+
+// Only a global operation may snapshot or restore other hosts' files.
+func targetTransaction(loc locations, host string, action func() error) error {
+	var paths []string
+	if host == "" || host == "codex" {
+		paths = append(paths, loc.CodexConfig, loc.CodexCatalog)
+	}
+	if host == "" || host == "claude" {
+		paths = append(paths, loc.ClaudeSettings)
+	}
+	if host == "" || host == "pi" {
+		paths = append(paths, loc.PiModels)
+	}
+	if (host == "" || host == "dsh") && loc.DshControl != "" {
+		paths = append(paths, loc.DshControl)
+	}
+	files, err := snapshots(append(paths, loc.State, loc.Config)...)
 	if err != nil {
 		return err
 	}
@@ -65,106 +84,146 @@ func transaction(loc locations, action func() error) error {
 }
 
 func syncModels(cfg config, loc locations, saved *state, host string) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 17*time.Second)
-	defer cancel()
-	modelsByHost := make(map[string][]model)
-	var public *publicCache
+	return syncTargets(cfg.Targets, loc, saved, host, nil)
+}
+
+// syncTargets commits one target at a time. For enable, requested is the
+// original selection and enabling tracks only changes that actually landed.
+func syncTargets(requested targets, loc locations, saved *state, host string, enabling *config) (int, error) {
+	var failures []error
+	var count int
+	synced := false
 	for _, name := range targetNames {
-		if !cfg.Targets.enabled(name) || (host != "" && host != name) {
+		if !requested.enabled(name) || (host != "" && host != name) {
 			continue
 		}
-		p, key, err := resolveProvider(loc, name)
-		var models []model
-		if err == nil {
-			models, err = fetchCatalog(ctx, p, key)
-		}
-		if err == nil && name == "pi" && slices.ContainsFunc(models, func(m model) bool { return m.Inputs == nil || m.Efforts == nil }) {
-			if public == nil {
-				loaded := loadPublicContexts(ctx, loc.Data)
-				public = &loaded
+		var next *config
+		if enabling != nil {
+			cfg := *enabling
+			if !cfg.Enabled {
+				// A global disable retained the selection, not active targets.
+				cfg.Targets = targets{}
 			}
-			models = fillPiCapabilities(models, *public)
+			cfg.Enabled = true
+			cfg.Targets.set(name, true)
+			next = &cfg
 		}
-		if err == nil && slices.ContainsFunc(models, func(m model) bool { return m.Window == 0 }) {
-			if public == nil {
-				loaded := loadPublicContexts(ctx, loc.Data)
-				public = &loaded
-			}
-			models = fillPublicContexts(models, *public)
-			if len(models) == 0 {
-				err = errors.New("provider returned no conversation models")
-			}
-		}
+		n, err := syncTarget(loc, saved, name, !synced, next)
 		if err != nil {
+			saved.LastErrorByHost = maps.Clone(saved.LastErrorByHost)
 			setLastError(saved, name, err.Error())
-			if saveErr := writeJSON(loc.State, saved); saveErr != nil {
-				return 0, errors.Join(err, saveErr)
-			}
+			failures = append(failures, fmt.Errorf("%s: %w", name, errors.Join(err, writeJSON(loc.State, saved))))
+			continue
+		}
+		if enabling != nil {
+			*enabling = *next
+		}
+		// modelCount describes the first successful catalog in target order,
+		// not the sum of the projections of potentially identical catalogs.
+		if !synced {
+			count, synced = n, true
+		}
+	}
+	if enabling != nil && !synced && len(failures) == 0 {
+		return 0, errors.New("no targets selected; use enable --host HOST")
+	}
+	return count, errors.Join(failures...)
+}
+
+func fetchTargetModels(loc locations, name string) ([]model, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 17*time.Second)
+	defer cancel()
+	p, key, err := resolveProvider(loc, name)
+	if err != nil {
+		return nil, err
+	}
+	models, err := fetchCatalog(ctx, p, key)
+	if err != nil {
+		return nil, err
+	}
+	needPi := name == "pi" && slices.ContainsFunc(models, func(m model) bool { return m.Inputs == nil || m.Efforts == nil })
+	needWindow := slices.ContainsFunc(models, func(m model) bool { return m.Window == 0 })
+	if needPi || needWindow {
+		public := loadPublicContexts(ctx, loc.Data)
+		if needPi {
+			models = fillPiCapabilities(models, public)
+		}
+		if needWindow {
+			models = fillPublicContexts(models, public)
+		}
+	}
+	if len(models) == 0 {
+		return nil, errors.New("provider returned no conversation models")
+	}
+	return models, nil
+}
+
+func syncTarget(loc locations, saved *state, name string, primary bool, enabling *config) (int, error) {
+	var models []model
+	if name != "dsh" {
+		var err error
+		models, err = fetchTargetModels(loc, name)
+		if err != nil {
 			return 0, err
 		}
-		modelsByHost[name] = models
 	}
-	models := modelsByHost["codex"]
-	if models == nil {
-		models = modelsByHost["claude"]
-	}
-	if models == nil {
-		models = modelsByHost["pi"]
-	}
-	if err := transaction(loc, func() error {
-		synced := make([]string, 0, len(targetNames))
-		for _, name := range targetNames {
-			if cfg.Targets.enabled(name) && (host == "" || host == name) {
-				synced = append(synced, name)
+	// Stage every in-place mutation, including the slices reused by the
+	// projections. A file rollback must leave the in-memory baseline intact.
+	next := *saved
+	next.LastSyncAtByTarget = maps.Clone(saved.LastSyncAtByTarget)
+	next.LastErrorByHost = maps.Clone(saved.LastErrorByHost)
+	count := len(models)
+	err := targetTransaction(loc, name, func() error {
+		var err error
+		switch name {
+		case "codex":
+			err = applyCodex(models, loc, &next.Managed)
+		case "claude":
+			next.Managed.ClaudeAliases = slices.Clone(saved.Managed.ClaudeAliases)
+			err = applyClaude(models, loc, &next.Managed)
+		case "pi":
+			next.Managed.PiLastModelIds = slices.Clone(saved.Managed.PiLastModelIds)
+			err = applyPi(models, loc, &next.Managed)
+		case "dsh":
+			// Only the bundle projects DSH models. Its acknowledgement gives
+			// us a count, but no model IDs to store in the CLI state.
+			if enabling != nil {
+				count, err = enableDshSync(loc)
+			} else {
+				count, err = requestDshSync(loc)
 			}
+		default:
+			return targetError()
 		}
-		if cfg.Targets.Codex && (host == "" || host == "codex") {
-			if err := applyCodex(modelsByHost["codex"], loc, &saved.Managed); err != nil {
-				return err
-			}
-		}
-		if cfg.Targets.Claude && (host == "" || host == "claude") {
-			if err := applyClaude(modelsByHost["claude"], loc, &saved.Managed); err != nil {
-				return err
-			}
-		}
-		if cfg.Targets.Pi && (host == "" || host == "pi") {
-			if err := applyPi(modelsByHost["pi"], loc, &saved.Managed); err != nil {
-				return err
-			}
+		if err != nil {
+			return err
 		}
 		now := time.Now().UTC().Format(time.RFC3339Nano)
-		if saved.LastSyncAtByTarget == nil {
-			saved.LastSyncAtByTarget = map[string]string{}
+		if next.LastSyncAtByTarget == nil {
+			next.LastSyncAtByTarget = map[string]string{}
 		}
-		for _, name := range synced {
-			saved.LastSyncAtByTarget[name] = now
-		}
-		saved.LastSyncAt, saved.Version = now, version
-		clearLastError(saved, synced...)
-		saved.ModelIDs = make([]string, 0, len(models))
-		for _, m := range models {
-			saved.ModelIDs = append(saved.ModelIDs, m.ID)
-		}
-		return writeJSON(loc.State, saved)
-	}); err != nil {
-		old, readErr := loadState(loc.State)
-		if readErr == nil {
-			if host != "" {
-				setLastError(&old, host, err.Error())
-			} else {
-				for _, name := range targetNames {
-					if cfg.Targets.enabled(name) {
-						setLastError(&old, name, err.Error())
-					}
-				}
+		next.LastSyncAtByTarget[name] = now
+		next.LastSyncAt, next.Version = now, version
+		clearLastError(&next, name)
+		if primary && name != "dsh" {
+			next.ModelIDs = make([]string, len(models))
+			for i, m := range models {
+				next.ModelIDs[i] = m.ID
 			}
-			_ = writeJSON(loc.State, old)
-			*saved = old
 		}
+		if err := writeJSON(loc.State, next); err != nil {
+			return err
+		}
+		if enabling != nil {
+			return writeJSON(loc.Config, enabling)
+		}
+		return nil
+	})
+	if err != nil {
 		return 0, err
 	}
-	return len(models), nil
+	*saved = next
+	return count, nil
 }
 
 // setLastError records one host's synchronization failure.
@@ -195,7 +254,12 @@ func disable(cfg config, loc locations, saved *state) error {
 			return err
 		}
 		cfg.Enabled = false
-		cfg.InitializedTargets = map[string]bool{"codex": true, "claude": true, "pi": true}
+		if cfg.Targets.Dsh {
+			if err := setDshEnabled(loc, false); err != nil {
+				return err
+			}
+		}
+		cfg.InitializedTargets = map[string]bool{"codex": true, "claude": true, "pi": true, "dsh": true}
 		saved.LastErrorByHost = nil
 		if err := writeJSON(loc.State, saved); err != nil {
 			return err
@@ -221,6 +285,10 @@ func status(cfg config, loc locations, saved state, host string) object {
 		if host != "" && host != name {
 			continue
 		}
+		if name == "dsh" {
+			sources[name] = dshStatus(loc)
+			continue
+		}
 		p, key, err := resolveProvider(loc, name)
 		source := object{"baseUrl": safeURL(p.BaseURL), "catalogUrl": safeURL(p.MetadataURL), "authConfigured": key != ""}
 		if err != nil {
@@ -228,12 +296,19 @@ func status(cfg config, loc locations, saved state, host string) object {
 		}
 		sources[name] = source
 	}
-	return object{"version": version, "enabled": cfg.Enabled, "targets": cfg.Targets,
+	out := object{"version": version, "enabled": cfg.Enabled, "targets": cfg.Targets,
 		"syncIntervalSeconds": cfg.SyncIntervalSeconds,
 		"sources":             sources,
 		"lastSyncAt":          saved.LastSyncAt, "lastSyncAtByTarget": saved.LastSyncAtByTarget, "lastErrorByHost": saved.LastErrorByHost, "modelCount": len(saved.ModelIDs), "modelIds": saved.ModelIDs,
 		"lastUpdateCheckAtByHost": saved.LastUpdateCheckAtByHost, "lastUpdateErrorByHost": saved.LastUpdateErrorByHost,
-		"paths": object{"config": loc.Config, "dataRoot": loc.Data, "codexCatalog": loc.CodexCatalog, "codexConfig": loc.CodexConfig, "claudeSettings": loc.ClaudeSettings, "piModels": loc.PiModels}}
+		"paths": object{"config": loc.Config, "dataRoot": loc.Data, "codexCatalog": loc.CodexCatalog, "codexConfig": loc.CodexConfig, "claudeSettings": loc.ClaudeSettings, "piModels": loc.PiModels,
+			"dshPatch": loc.DshPatch, "dshStatus": loc.DshStatus, "dshControl": loc.DshControl}}
+	if host == "dsh" {
+		source := sources[host].(object)
+		out["modelCount"], out["lastSyncAt"] = source["modelCount"], source["lastPass"]
+		delete(out, "modelIds")
+	}
+	return out
 }
 
 func parseArgs(args []string) (string, map[string]string, error) {
@@ -493,7 +568,7 @@ func run(args []string) error {
 		return err
 	}
 	if command == "help" || options["help"] == "true" {
-		fmt.Printf("model-list-plugin %s\nCommands: install enable disable sync status update uninstall hook\nOptions: --host codex|claude|pi --force --defer\n", version)
+		fmt.Printf("model-list-plugin %s\nCommands: install enable disable sync status update uninstall hook\nOptions: --host codex|claude|pi|dsh --force --defer\nDSH: install, enable, disable, sync, status, uninstall (bundle owns models; no hook)\n", version)
 		return nil
 	}
 	for option := range options {
@@ -502,6 +577,12 @@ func run(args []string) error {
 		default:
 			return fmt.Errorf("unknown option --%s", option)
 		}
+	}
+	if !validHost(options["host"], true) {
+		return targetError()
+	}
+	if command == "hook" && options["host"] == "dsh" {
+		return nil
 	}
 	loc, err := locationsFor()
 	if err != nil {
@@ -568,6 +649,11 @@ func run(args []string) error {
 	}
 	switch command {
 	case "install":
+		if options["host"] == "dsh" {
+			if err := installDsh(loc, &cfg); err != nil {
+				return err
+			}
+		}
 		if _, err := os.Stat(loc.Config); errors.Is(err, os.ErrNotExist) {
 			if err := writeJSON(loc.Config, cfg); err != nil {
 				return err
@@ -595,23 +681,27 @@ func run(args []string) error {
 			}
 			cfg.Targets.set(host, true)
 		}
-		cfg.Enabled = true
 		if options["defer"] == "true" {
-			if err := writeJSON(loc.Config, cfg); err != nil {
+			if cfg.Targets == (targets{}) {
+				return errors.New("no targets selected; use enable --host HOST")
+			}
+			cfg.Enabled = true
+			if cfg.Targets.Dsh && (host == "" || host == "dsh") {
+				if err := targetTransaction(loc, "dsh", func() error {
+					if err := setDshEnabled(loc, true); err != nil {
+						return err
+					}
+					return writeJSON(loc.Config, cfg)
+				}); err != nil {
+					return err
+				}
+			} else if err := writeJSON(loc.Config, cfg); err != nil {
 				return err
 			}
 			printJSON(status(cfg, loc, saved, host))
 			return nil
 		}
-		var count int
-		err := transaction(loc, func() error {
-			var syncErr error
-			count, syncErr = syncModels(cfg, loc, &saved, host)
-			if syncErr != nil {
-				return syncErr
-			}
-			return writeJSON(loc.Config, cfg)
-		})
+		count, err := syncTargets(cfg.Targets, loc, &saved, host, &cfg)
 		if err != nil {
 			return err
 		}
@@ -626,8 +716,12 @@ func run(args []string) error {
 				cfg.InitializedTargets = make(map[string]bool)
 			}
 			cfg.InitializedTargets[host] = true
-			if err := transaction(loc, func() error {
+			if err := targetTransaction(loc, host, func() error {
 				switch host {
+				case "dsh":
+					if err := setDshEnabled(loc, false); err != nil {
+						return err
+					}
 				case "codex":
 					if err := restoreCodex(loc, &saved.Managed); err != nil {
 						return err
@@ -642,7 +736,7 @@ func run(args []string) error {
 					}
 				}
 				cfg.Targets.set(host, false)
-				cfg.Enabled = cfg.Targets.enabled("codex") || cfg.Targets.enabled("claude") || cfg.Targets.enabled("pi")
+				cfg.Enabled = cfg.Enabled && slices.ContainsFunc(targetNames, cfg.Targets.enabled)
 				clearLastError(&saved, host)
 				if err := writeJSON(loc.State, saved); err != nil {
 					return err
@@ -679,6 +773,16 @@ func run(args []string) error {
 		}
 		printJSON(object{"synced": true, "modelCount": count, "status": status(cfg, loc, saved, host)})
 	case "uninstall":
+		if options["host"] != "" {
+			if options["host"] != "dsh" {
+				return errors.New("only DSH supports targeted uninstall; use disable --host for other targets")
+			}
+			if err := uninstallDsh(loc, &cfg, &saved); err != nil {
+				return err
+			}
+			printJSON(object{"uninstalled": true, "host": "dsh"})
+			return nil
+		}
 		if err := disable(cfg, loc, &saved); err != nil {
 			return err
 		}

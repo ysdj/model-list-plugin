@@ -272,10 +272,13 @@ func TestSyncAndRestorePreservesOtherChanges(t *testing.T) {
 	}
 }
 
-func TestSyncRollsBackOnInvalidClaudeSettings(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte(`{"data":[{"id":"m"}]}`)) }))
+func TestSyncKeepsCodexOnInvalidClaudeSettings(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"m","context_window":128000}]}`))
+	}))
 	defer server.Close()
 	loc := testLocations(t)
+	t.Setenv("MODEL_LIST_PLUGIN_CODEX_EXECUTABLE", filepath.Join(loc.Data, "missing-codex"))
 	if err := writeFile(loc.CodexConfig, []byte("model_provider = 'test'\n[model_providers.test]\nbase_url = '"+server.URL+"'\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -283,16 +286,21 @@ func TestSyncRollsBackOnInvalidClaudeSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg := defaultConfig()
-	saved := state{}
-	if _, err := syncModels(cfg, loc, &saved, ""); err == nil {
-		t.Fatal("expected invalid settings error")
+	saved := state{LastErrorByHost: map[string]string{"codex": "stale"}}
+	count, err := syncModels(cfg, loc, &saved, "")
+	if count != 1 || err == nil || !strings.Contains(err.Error(), "claude:") {
+		t.Fatalf("expected one successful model and a Claude error: count=%d err=%v", count, err)
 	}
-	if _, err := os.Stat(loc.CodexCatalog); !os.IsNotExist(err) {
-		t.Fatalf("catalog not rolled back: %v", err)
+	if _, err := os.Stat(loc.CodexCatalog); err != nil {
+		t.Fatalf("lost Codex catalog: %v", err)
 	}
-	raw, _ := os.ReadFile(loc.ClaudeSettings)
-	if string(raw) != "{" {
-		t.Fatalf("settings changed: %s", raw)
+	if saved.Managed.Codex == nil || !reflect.DeepEqual(saved.ModelIDs, []string{"m"}) ||
+		saved.LastSyncAtByTarget["codex"] == "" || saved.LastSyncAtByTarget["claude"] != "" ||
+		len(saved.LastErrorByHost) != 1 || saved.LastErrorByHost["claude"] == "" {
+		t.Fatalf("incorrect partial sync state: %+v", saved)
+	}
+	if raw, err := os.ReadFile(loc.ClaudeSettings); err != nil || string(raw) != "{" {
+		t.Fatalf("settings changed: %s %v", raw, err)
 	}
 }
 

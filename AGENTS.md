@@ -119,6 +119,18 @@ the thread keeps the window it started with even though the file is correct.
 then `PI_CODING_AGENT_DIR=<dir> pi --list-models` shows the windows, output caps,
 thinking availability and image support the file states.
 
+## DSH ownership and migration · DSH 写入归属与迁移
+
+**One writer.** The `dsh-model-list-sync` bundle alone updates `llm-pi-ai.providers.<route>.models` via revision-checked Settings operations. Never project models from Go, edit the profile YAML in the plugin, or put the patch in a Go rollback. Exit the HMR transaction before timers and Settings writes. Preserve local `name` and `compat`; keep failed routes, and veto the batch below half. Do not log raw service errors, URLs or keys.
+
+**唯一写入方。** 仅 `dsh-model-list-sync` 通过带版本校验的 Settings 操作更新 `llm-pi-ai.providers.<route>.models`。禁止 Go 直接投影、插件改写 profile YAML 或 Go 回滚整个补丁。创建定时器与写设置前退出 HMR 事务。保留用户 `name`、`compat`，失败路由不写，任一路由不足一半则整批不写。不得记录原始服务异常、URL 或密钥。
+
+**Lifecycle.** The Go `dsh` switch is opt-in on new and migrated configurations; the standalone bundle defaults on. Back up and remove a legacy `model-list-sync` insert before selecting the package. `install/enable/disable/sync/status/uninstall --host dsh` control the bundle, never a second sync loop. Only accept the matching request, writer and profile as an acknowledgement. Each target needs its own timeout, rollback and error; never wrap batch enable in a global rollback.
+
+**生命周期。** Go 的 `dsh` 开关在新旧配置中均默认关闭，独立 bundle 默认启用。选包前备份并移除旧 `model-list-sync` 插入项。`install/enable/disable/sync/status/uninstall --host dsh` 管理同一插件，不启动第二套同步。仅接受匹配请求、写入方和 profile 的回执。各目标独立超时、回滚和记录错误，批量启用不得套全局回滚。
+
+**Verify / 验证：** `go test ./...`, `go vet ./...`, `npm --prefix plugins/model-list-plugin/dsh test`. Check `sources.dsh.writer` and the last report on `web`; a selected bundle alone does not prove it ran. 检查 `web` 下的写入方和最近回执；仅选中组合包不能证明运行成功。
+
 ## Windows and the desktop app
 
 - A process started from the Bash tool is killed by the tool's process-tree
@@ -162,12 +174,14 @@ architectures.
 
 ## Version bumps
 
-Four files carry the version and a release must move all of them:
+Five files carry the version and a release must move all of them:
 `store.go` (`const version`), `plugins/model-list-plugin/.claude-plugin/plugin.json`,
 `plugins/model-list-plugin/.codex-plugin/plugin.json`, and
-`plugins/model-list-plugin/pi/package.json`.  The Codex one is easy to miss
+`plugins/model-list-plugin/pi/package.json` and `plugins/model-list-plugin/dsh/package.json`.  The Codex one is easy to miss
 because it lives in its own hidden directory, and the pi package's version is
 what a `pi install` pinned to a tag reports.
+
+发布时同步更新以上五处版本号。Go 源码有改动时，重新生成并提交 macOS 通用版（两种架构，16 KiB 对齐）和 Windows x64 两个二进制文件。
 
 ## Scratch paths and tools
 

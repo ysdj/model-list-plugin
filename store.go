@@ -14,16 +14,17 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-const version = "0.3.4"
+const version = "0.3.5"
 const pluginName = "model-list-plugin"
 
 type targets struct {
 	Codex  bool `json:"codex"`
 	Claude bool `json:"claude"`
 	Pi     bool `json:"pi"`
+	Dsh    bool `json:"dsh"`
 }
 
-var targetNames = []string{"codex", "claude", "pi"}
+var targetNames = []string{"codex", "claude", "pi", "dsh"}
 
 // targetEnabled reports the target's own switch.  It lets the sync, the status
 // and the hooks ask one question in one place when a target joins the list.
@@ -35,6 +36,8 @@ func (t targets) enabled(host string) bool {
 		return t.Claude
 	case "pi":
 		return t.Pi
+	case "dsh":
+		return t.Dsh
 	}
 	return false
 }
@@ -47,6 +50,8 @@ func (t *targets) set(host string, value bool) {
 		t.Claude = value
 	case "pi":
 		t.Pi = value
+	case "dsh":
+		t.Dsh = value
 	}
 }
 
@@ -60,7 +65,8 @@ type config struct {
 func defaultConfig() config {
 	// The pi target starts off: a pi session's own hook turns it on the first
 	// time it runs, the same way the other two clients do.  Codex and Claude keep
-	// their default so an install with no hook yet still syncs them.
+	// their default so an install with no hook yet still syncs them. DSH is
+	// opt-in, even when upgrading: only its bundle writes provider models.
 	return config{Targets: targets{Codex: true, Claude: true}, InitializedTargets: map[string]bool{}, SyncIntervalSeconds: 60}
 }
 
@@ -108,7 +114,8 @@ type locations struct {
 	Data, Config, State, Lock, CodexConfig, CodexCatalog, ClaudeSettings string
 	// PiModels is pi's models.json, which the pi target adds and repairs; the
 	// plugin never takes the file over, because pi keeps its credentials there.
-	PiModels string
+	PiModels                                                 string
+	DshProfile, DshManifest, DshPatch, DshStatus, DshControl string
 }
 
 func locationsFor() (locations, error) {
@@ -130,6 +137,17 @@ func locationsFor() (locations, error) {
 	codexHome := first(os.Getenv("CODEX_HOME"), filepath.Join(home, ".codex"))
 	claudeHome := first(os.Getenv("CLAUDE_CONFIG_DIR"), filepath.Join(home, ".claude"))
 	piHome := first(os.Getenv("PI_CODING_AGENT_DIR"), filepath.Join(home, ".pi", "agent"))
+	dshHome := first(os.Getenv("DSH_HOME"), filepath.Join(home, ".dsh"))
+	profile := first(os.Getenv("DSH_PROFILE"), "web")
+	if profile == "." || profile == ".." || profile == "node_modules" || strings.ContainsAny(profile, `/\&|<>^%!?"`+"\r\n") {
+		return locations{}, errors.New("invalid DSH profile name")
+	}
+	profileDir := filepath.Join(dshHome, "profiles", profile)
+	// Keep the original web status path; never share controls across profiles.
+	syncDir := dshHome
+	if profile != "web" {
+		syncDir = profileDir
+	}
 	return locations{
 		Data:           data,
 		Config:         first(os.Getenv("MODEL_LIST_PLUGIN_CONFIG"), filepath.Join(data, "config.json")),
@@ -139,6 +157,11 @@ func locationsFor() (locations, error) {
 		CodexCatalog:   filepath.Join(codexHome, pluginName+"-catalog.json"),
 		ClaudeSettings: first(os.Getenv("MODEL_LIST_PLUGIN_CLAUDE_SETTINGS"), filepath.Join(claudeHome, "settings.json")),
 		PiModels:       first(os.Getenv("MODEL_LIST_PLUGIN_PI_MODELS"), filepath.Join(piHome, "models.json")),
+		DshProfile:     profile,
+		DshManifest:    filepath.Join(profileDir, "package.json"),
+		DshPatch:       filepath.Join(profileDir, "cordis.patch.yml"),
+		DshStatus:      filepath.Join(syncDir, "model-list-sync.json"),
+		DshControl:     filepath.Join(syncDir, "model-list-sync.control.json"),
 	}, nil
 }
 
@@ -190,7 +213,7 @@ func loadConfig(path string) (config, error) {
 			return value, fmt.Errorf("invalid JSON in %s: %w", path, err)
 		}
 		if _, exists := fields["initializedTargets"]; !exists {
-			value.InitializedTargets = map[string]bool{"codex": true, "claude": true, "pi": false}
+			value.InitializedTargets = map[string]bool{"codex": true, "claude": true, "pi": false, "dsh": false}
 		}
 	}
 	if value.SyncIntervalSeconds < 0 {
@@ -448,7 +471,7 @@ func resolveProvider(loc locations, host string) (provider, string, error) {
 		result.AuthMode = primary.Mode
 		return result, primary.Value, nil
 	default:
-		return provider{}, "", errors.New("host must be codex, claude or pi")
+		return provider{}, "", targetError()
 	}
 }
 

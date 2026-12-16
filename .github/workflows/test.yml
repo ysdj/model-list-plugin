@@ -17,3 +17,8 @@ jobs:
           go-version: '1.24'
           cache: true
       - run: go test ./...
+      - run: go vet ./...
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm --prefix plugins/model-list-plugin/dsh test

@@ -1,0 +1,12 @@
+- insert:
+    - id: model-list-sync
+      name: dsh-model-list-sync
+      config:
+        enabled: true
+        providers: []
+        protocol: [openai-completions, openai-responses, anthropic-messages]
+        replace: true
+        intervalMinutes: 30
+        timeoutMs: 20000
+        includeOffLevel: true
+        newModelInput: [text, image]
