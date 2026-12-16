@@ -18,6 +18,12 @@ func stubDsh(t *testing.T, loc locations) {
 	}
 }
 
+func TestDshDefaultSourceUsesRepositoryURL(t *testing.T) {
+	if dshSource != "https://github.com/ysdj/model-list-plugin" {
+		t.Fatalf("unexpected DSH fallback source: %q", dshSource)
+	}
+}
+
 func TestDshMigration(t *testing.T) {
 	cfg := defaultConfig()
 	if !validHost("dsh", false) || cfg.Targets.Dsh || !cfg.Targets.Codex || !cfg.Targets.Claude || cfg.Targets.Pi || cfg.SyncIntervalSeconds != 60 {

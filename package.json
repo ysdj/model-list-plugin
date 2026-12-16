@@ -1,0 +1,50 @@
+{
+  "name": "dsh-model-list-sync",
+  "version": "0.3.5",
+  "description": "Sync DSH provider model lists from their own endpoints, keeping local names and compatibility settings.",
+  "type": "module",
+  "main": "plugins/model-list-plugin/dsh/lib/index.js",
+  "exports": {
+    ".": "./plugins/model-list-plugin/dsh/lib/index.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./plugins/model-list-plugin/dsh/locale/*.json",
+    "./icon": "./plugins/model-list-plugin/dsh/icon.svg"
+  },
+  "files": [
+    "plugins/model-list-plugin/dsh/lib/",
+    "plugins/model-list-plugin/dsh/cordis.patch.yml",
+    "plugins/model-list-plugin/dsh/locale/",
+    "plugins/model-list-plugin/dsh/icon.svg",
+    "plugins/model-list-plugin/dsh/README.md"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=20",
+    "dsh": "^0.3.0-rc.2"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.2.0",
+    "@deepseek-ai/dsh-settings": "^0.3.0-rc.2"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": { "optional": true },
+    "@deepseek-ai/dsh-settings": { "optional": true }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ysdj/model-list-plugin.git"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "plugins/model-list-plugin/dsh/cordis.patch.yml"
+    },
+    "engines": {
+      "dsh": ">=0.3.0-rc.2 <0.4.0-0"
+    },
+    "compatibility": {
+      "dshReleases": {
+        "0.3.0-rc.2": "compatible"
+      }
+    }
+  }
+}

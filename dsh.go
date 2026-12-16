@@ -15,7 +15,7 @@ import (
 )
 
 const dshBundle = "dsh-model-list-sync"
-const dshSource = "github:ysdj/model-list-plugin#path:plugins/model-list-plugin/dsh"
+const dshSource = "https://github.com/ysdj/model-list-plugin"
 
 type dshControl struct {
 	Enabled     bool   `json:"enabled"`

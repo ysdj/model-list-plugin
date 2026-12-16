@@ -174,14 +174,14 @@ architectures.
 
 ## Version bumps
 
-Five files carry the version and a release must move all of them:
+Six files carry the version and a release must move all of them:
 `store.go` (`const version`), `plugins/model-list-plugin/.claude-plugin/plugin.json`,
-`plugins/model-list-plugin/.codex-plugin/plugin.json`, and
-`plugins/model-list-plugin/pi/package.json` and `plugins/model-list-plugin/dsh/package.json`.  The Codex one is easy to miss
-because it lives in its own hidden directory, and the pi package's version is
-what a `pi install` pinned to a tag reports.
+`plugins/model-list-plugin/.codex-plugin/plugin.json`, `plugins/model-list-plugin/pi/package.json`,
+`plugins/model-list-plugin/dsh/package.json`, and the repository-root `package.json` DSH install facade.
+The root and nested DSH manifests must stay in sync. The Codex manifest is easy to miss because it lives
+in its own hidden directory, and the pi package version is what a `pi install` pinned to a tag reports.
 
-发布时同步更新以上五处版本号。Go 源码有改动时，重新生成并提交 macOS 通用版（两种架构，16 KiB 对齐）和 Windows x64 两个二进制文件。
+发布时同步更新以上六处版本号。Go 源码有改动时，重新生成并提交 macOS 通用版（两种架构，16 KiB 对齐）和 Windows x64 两个二进制文件。
 
 ## Scratch paths and tools
 

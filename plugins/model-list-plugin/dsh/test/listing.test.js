@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
@@ -5,6 +6,25 @@ import {
   levelsFromListing, listingUrl, mapRoute, mergeLadder, parseListing, planSync,
   resolveOptions, routeIds, sameJson,
 } from '../lib/index.js'
+
+const rootPackage = JSON.parse(readFileSync(new URL('../../../../package.json', import.meta.url), 'utf8'))
+const bundlePackage = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+
+test('repository-root install spec delegates to the DSH bundle', () => {
+  assert.equal(rootPackage.name, bundlePackage.name)
+  assert.equal(rootPackage.version, bundlePackage.version)
+  assert.equal(rootPackage.engines.dsh, bundlePackage.engines.dsh)
+  assert.equal(rootPackage['dsh'].bundle.patch, 'plugins/model-list-plugin/dsh/cordis.patch.yml')
+  assert.equal(rootPackage.main, 'plugins/model-list-plugin/dsh/lib/index.js')
+  assert.equal(rootPackage.exports['.'], './plugins/model-list-plugin/dsh/lib/index.js')
+  assert.equal(rootPackage.exports['./locale/*.json'], './plugins/model-list-plugin/dsh/locale/*.json')
+  assert.equal(rootPackage.exports['./icon'], './plugins/model-list-plugin/dsh/icon.svg')
+  assert.equal(rootPackage['dsh'].engines.dsh, bundlePackage['dsh'].engines.dsh)
+  assert.ok(rootPackage.files.includes('plugins/model-list-plugin/dsh/lib/'))
+  assert.ok(rootPackage.files.includes('plugins/model-list-plugin/dsh/cordis.patch.yml'))
+  assert.ok(rootPackage.files.includes('plugins/model-list-plugin/dsh/locale/'))
+  assert.ok(rootPackage.files.includes('plugins/model-list-plugin/dsh/icon.svg'))
+})
 
 const baseURL = 'https://gateway.example/v1'
 const profile = { baseURL }

@@ -6,18 +6,18 @@
 
 ## Install · 安装
 
-Choose one source. Keep a linked local directory in place. Remove a legacy `model-list-sync` insert before installing: the bundle supplies that row.
+For a local checkout, add the bundle directory. To install from GitHub, enter the repository URL `https://github.com/ysdj/model-list-plugin` in DSH. The repository root manifest exposes this bundle. Remove a legacy `model-list-sync` insert before installing: the bundle supplies that row.
 
-任选一种来源。若本地安装使用链接，请保留源目录。安装前移除临时插件的 `model-list-sync` 插入项；正式包已提供该行。
+本地 checkout 可添加 bundle 目录；从 GitHub 安装时，在 DSH 中直接输入仓库地址 `https://github.com/ysdj/model-list-plugin`。仓库根目录清单会指向此 bundle。安装前移除临时插件的 `model-list-sync` 插入项；正式包已提供该行。
 
 ```sh
 dsh plugin --profile web add "$PWD/plugins/model-list-plugin/dsh"
 ```
 
-Or from GitHub · 或从 GitHub 安装：
+Or enter the repository URL directly · 或直接输入仓库地址：
 
 ```sh
-dsh plugin --profile web add github:ysdj/model-list-plugin#path:plugins/model-list-plugin/dsh
+dsh plugin --profile web add https://github.com/ysdj/model-list-plugin
 ```
 
 ## Single writer · 唯一写入方
