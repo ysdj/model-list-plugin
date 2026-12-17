@@ -1,6 +1,6 @@
 {
   "name": "dsh-model-list-sync",
-  "version": "0.3.5",
+  "version": "0.3.6",
   "description": "Sync DSH provider model lists from their own endpoints, keeping local names and compatibility settings.",
   "type": "module",
   "main": "plugins/model-list-plugin/dsh/lib/index.js",

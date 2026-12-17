@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -116,22 +117,50 @@ func piMaxTokens(m model) int {
 	return min(m.MaxOutput, window)
 }
 
+// A gateway tag can itself contain a slash, as in model(awsq/kiro).
+var piRoutePattern = regexp.MustCompile(`^([^()]+)\([^()]+\)$`)
+
+// Only inherit positive image support, not the base model's window, effort
+// ladder or a restriction on a user's entry.
+func piRouteSupportsImage(id string, listedInputs map[string][]string, cache publicCache) bool {
+	match := piRoutePattern.FindStringSubmatch(id)
+	if match == nil {
+		return false
+	}
+	baseID := match[1]
+	if inputs, ok := listedInputs[baseID]; ok {
+		return slices.Contains(inputs, "image")
+	}
+	base, ok := cache.lookup(baseID)
+	return ok && !base.NonChat && slices.Contains(base.Inputs, "image")
+}
+
 // fillPiCapabilities fills the capabilities an endpoint did not state from the
 // same public catalogues the window lookup uses.  A gateway that lists only a
 // context window would otherwise leave pi unable to send an image to a model
 // it serves as a vision model, and would hide thinking on a reasoning model.
 // A capability the endpoint did state is never overwritten.
 func fillPiCapabilities(models []model, cache publicCache) []model {
+	listedInputs := make(map[string][]string)
+	for _, m := range models {
+		if len(m.Inputs) > 0 {
+			listedInputs[m.ID] = m.Inputs
+		}
+	}
 	for index, m := range models {
 		if m.Inputs != nil && m.Efforts != nil {
 			continue
 		}
-		meta, ok := cache.lookup(m.ID)
-		if !ok || meta.NonChat {
+		meta, _ := cache.lookup(m.ID)
+		if meta.NonChat {
 			continue
 		}
-		if m.Inputs == nil && len(meta.Inputs) > 0 {
-			models[index].Inputs = meta.Inputs
+		if m.Inputs == nil {
+			if len(meta.Inputs) > 0 {
+				models[index].Inputs = meta.Inputs
+			} else if piRouteSupportsImage(m.ID, listedInputs, cache) {
+				models[index].Inputs = []string{"text", "image"}
+			}
 		}
 		if m.Efforts == nil && len(meta.Efforts) > 0 {
 			models[index].Efforts = meta.Efforts
