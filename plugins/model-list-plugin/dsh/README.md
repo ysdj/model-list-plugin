@@ -1,8 +1,10 @@
 # DSH model list sync · DSH 模型列表同步
 
-`dsh-model-list-sync` is a self-contained Cordis Host bundle for DSH `^0.3.0-rc.2`. It needs no Go binary, hooks or separate service. Configure your routes in **Settings → Models**, then enable **Model list sync** under **Plugins**.
+`dsh-model-list-sync` is a self-contained Cordis Host bundle for DSH `^0.3.0-rc.2`. It needs no native CLI binary, hooks or separate service. Configure your routes in **Settings → Models**, then enable **Model list sync** under **Plugins**.
 
-`dsh-model-list-sync` 是适用于 DSH `^0.3.0-rc.2` 的独立 Cordis 宿主插件，无需 Go、钩子或额外服务。在**设置 → 模型**配置路由，在**插件 → 模型列表同步**中启用。
+`dsh-model-list-sync` 是适用于 DSH `^0.3.0-rc.2` 的独立 Cordis 宿主插件，无需本机 CLI、钩子或额外服务。在**设置 → 模型**配置路由，在**插件 → 模型列表同步**中启用。
+
+The bundle ships its Rust listing and merge code as WebAssembly. The Node entry point calls the DSH Settings and credentials services. No Rust toolchain is required to use the plugin.
 
 ## Install · 安装
 
@@ -22,9 +24,9 @@ dsh plugin --profile web add https://github.com/ysdj/model-list-plugin
 
 ## Single writer · 唯一写入方
 
-Only the bundle writes `llm-pi-ai.providers.<route>.models` via Settings, using the revision it read. No other provider fields are replaced. The optional Go CLI manages the package and a pause switch; `sync --host dsh` sends one request and waits up to 25 seconds for its matching report. It never fetches or writes DSH models. `enable --host dsh --defer` resumes without waiting. A disabled DSH plugin or deselected bundle must be re-enabled in Plugins. Pausing or removing leaves the last lists in place.
+Only the bundle writes `llm-pi-ai.providers.<route>.models` via Settings, using the revision it read. No other provider fields are replaced. The optional Rust CLI manages the package and a pause switch; `sync --host dsh` sends one request and waits up to 25 seconds for its matching report. It never fetches or writes DSH models. `enable --host dsh --defer` resumes without waiting. A disabled DSH plugin or deselected bundle must be re-enabled in Plugins. Pausing or removing leaves the last lists in place.
 
-只有 bundle 经 Settings 按读取时的版本写入 `llm-pi-ai.providers.<route>.models`，不替换路由其他字段。可选的 Go CLI 管理包和暂停开关；`sync --host dsh` 只发送一次请求并等待对应回执，超时 25 秒。Go 不拉取或写入 DSH 模型。`enable --host dsh --defer` 恢复运行但不等同步。若在 DSH 中禁用了插件或组合包，请先在插件页重新启用。暂停和卸载都保留最后的列表。
+只有 bundle 经 Settings 按读取时的版本写入 `llm-pi-ai.providers.<route>.models`，不替换路由其他字段。可选的 Rust CLI 管理包和暂停开关；`sync --host dsh` 只发送一次请求并等待对应回执，超时 25 秒。CLI 不拉取或写入 DSH 模型。`enable --host dsh --defer` 恢复运行但不等同步。若在 DSH 中禁用了插件或组合包，请先在插件页重新启用。暂停和卸载都保留最后的列表。
 
 The web profile writes `model-list-sync.json` (last pass) and optionally `model-list-sync.control.json` (CLI pause/request) under `$DSH_HOME` (default `~/.dsh`). Other profiles keep these two files under `$DSH_HOME/profiles/<profile>`. `status --host dsh` separates the CLI target from the selected bundle, its `writerBasis` (`configured`, not runtime-confirmed), `runtime: unknown` and the last observed pass. A saved selection is not proof of a running process.
 

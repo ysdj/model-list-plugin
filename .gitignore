@@ -5,3 +5,5 @@
 
 # Test scratch files
 test/fixtures/.tmp/
+
+/target/

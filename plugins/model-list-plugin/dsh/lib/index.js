@@ -1,39 +1,36 @@
-/**
- * The bundle is the sole writer of llm-pi-ai provider models. The Go CLI
- * installs it and requests one pass; it never projects models or edits YAML.
- * Failed routes keep their lists; a suspicious drop vetoes the whole batch.
- */
+// Cordis owns the Settings revision, timers, credentials and network I/O.
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { invoke } from './dsh_core.cjs'
 
 export const name = 'model-list-sync'
-
-/** The settings namespace whose provider routes are synchronized. */
 const TARGET_NS = 'llm-pi-ai'
-
-/** Protocols that expose a readable model listing. */
-export const LISTABLE_PROTOCOLS = ['openai-completions', 'openai-responses', 'anthropic-messages']
-
-/** pi-ai's accepted thinking levels, in escalation order. */
-const LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-
-/** pi-ai's accepted request modalities. */
-const MODALITIES = ['text', 'image']
-
-/** Debounce settings feedback, not explicit requests or the interval. */
 const MIN_FETCH_INTERVAL_MS = 60_000
 
-const DEFAULTS = {
-  enabled: true,
-  providers: [],
-  protocol: LISTABLE_PROTOCOLS,
-  replace: true,
-  intervalMinutes: 30,
-  timeoutMs: 20_000,
-  includeOffLevel: true,
-  newModelInput: ['text', 'image'],
+function core(method, ...args) {
+  try {
+    return JSON.parse(invoke(method, JSON.stringify(args))) ?? undefined
+  } catch (error) {
+    if (typeof error === 'string') throw new Error(error)
+    throw error
+  }
 }
+
+export const LISTABLE_PROTOCOLS = core('protocols')
+export const resolveOptions = (config = {}) => core('options', config)
+export const listingUrl = (profile) => core('url', profile)
+export const parseListing = (body) => core('parse', body)
+export const isChatEntry = (raw) => core('chat', raw)
+export const levelsFromListing = (raw, includeOff = true) => core('levels', raw, includeOff)
+export const mergeLadder = (listed, previous) => core('ladder', listed, previous)
+export const effortsFromListing = (raw, includeOff = true) => mergeLadder(levelsFromListing(raw, includeOff))
+export const inputFromListing = (raw) => core('input', raw)
+export const sameJson = (a, b) => core('equal', a, b)
+export const mapRoute = (_profile, rows, previous, options) => core('map', rows, previous, options)
+export const isSyncable = (profile, options) => core('eligible', profile, options)
+export const routeIds = (providers, options) => core('routes', providers, options)
+export const planSync = (providers, listings, options) => core('plan', providers, Object.fromEntries(listings), options)
 
 /** Read one scalar entry of the managed credential document's `refs:` block. */
 export function readStoredRef(home, name, dir = join(home, '.dsh')) {
@@ -60,210 +57,7 @@ export function readStoredRef(home, name, dir = join(home, '.dsh')) {
   return undefined
 }
 
-/**
- * One route's listing URL. OpenAI protocols list at `{baseURL}/models`;
- * Anthropic lists at `{root}/v1/models` where the root drops one trailing
- * `/v1` (gateway documentation publishes both spellings of the same root).
- */
-export function listingUrl(profile) {
-  const base = String(profile?.baseURL ?? '').replace(/\/+$/, '')
-  if (base.length === 0) return undefined
-  const api = profile?.api ?? 'openai-completions'
-  if (!LISTABLE_PROTOCOLS.includes(api)) return undefined
-  if (api !== 'anthropic-messages') return `${base}/models`
-  return `${base.endsWith('/v1') ? base.slice(0, -3) : base}/v1/models?limit=1000`
-}
-
-// Only controlled messages reach diagnostics, never URLs, headers, response
-// bodies, credential-service exceptions or Settings validation payloads.
-class ListingError extends Error {
-  constructor(url, reason) {
-    super(`${url} ${reason}`)
-    this.reason = reason
-  }
-}
-
-/** A positive integer field of a listing entry, or `undefined`. */
-function positive(...candidates) {
-  for (const candidate of candidates) {
-    if (typeof candidate === 'number' && Number.isInteger(candidate) && candidate > 0) return candidate
-  }
-  return undefined
-}
-
-/** A non-empty string field of a listing entry, or `undefined`. */
-function text(...candidates) {
-  for (const candidate of candidates) {
-    if (typeof candidate === 'string' && candidate.length > 0) return candidate
-  }
-  return undefined
-}
-
-/**
- * The listing entries of one reply, as `{ id, raw }`.
- *
- * The standard `data` array wins over an enriched `models` map, whose property
- * key is the request-facing id. Rows without a usable id are skipped rather
- * than failing the whole read.
- */
-export function parseListing(body) {
-  const data = body?.data
-  if (Array.isArray(data)) {
-    return data.map((raw) => ({ id: text(raw?.id), raw })).filter((row) => row.id !== undefined)
-  }
-  const models = body?.models
-  if (models === null || typeof models !== 'object' || Array.isArray(models)) throw new Error('listing has neither a "data" array nor a "models" object')
-  return Object.entries(models)
-    .filter(([, raw]) => raw !== null && typeof raw === 'object' && !Array.isArray(raw))
-    .map(([key, raw]) => ({ id: text(key, raw?.id), raw }))
-    .filter((row) => row.id !== undefined)
-}
-
-/** Whether one listing entry can serve a chat request. */
-export function isChatEntry(raw) {
-  if (raw?.conversation === false) return false
-  const mode = raw?.mode
-  if (typeof mode === 'string' && mode.length > 0 && mode !== 'chat') return false
-  // A media type alone is not a signal that this route stopped serving a model.
-  return true
-}
-
-/** An identity ladder: each level sends its own name, `off` sends nothing. */
-function ladder(levels) {
-  const dict = {}
-  for (const level of LEVELS) if (levels.includes(level)) dict[level] = level === 'off' ? null : level
-  return dict
-}
-
-/** The reasoning levels a listing declares, in escalation order. */
-export function levelsFromListing(raw, includeOff = true) {
-  const values = Array.isArray(raw?.supported_efforts) ? raw.supported_efforts : undefined
-  if (values === undefined) return undefined
-  const offered = new Set()
-  for (const value of values) if (typeof value === 'string' && LEVELS.includes(value)) offered.add(value)
-  const usable = LEVELS.filter((level) => offered.has(level) && (includeOff || level !== 'off'))
-  return usable.length === 0 ? undefined : usable
-}
-
-/** The reasoning ladder a listing declares, as a pi-ai `reasoningEfforts` dict. */
-export function effortsFromListing(raw, includeOff = true) {
-  const usable = levelsFromListing(raw, includeOff)
-  return usable === undefined ? undefined : ladder(usable)
-}
-
-/**
- * The ladder one model should carry.
- *
- * The listing wins: it is the gateway's own answer to "which levels do you
- * accept", so a level it retires is dropped and a level it adds appears on the
- * next pass. Only when the listing says nothing does the row's existing ladder
- * stay, because a hand-written entry is better than a model with no way to
- * think.
- */
-export function mergeLadder(listed, previous) {
-  if (listed === undefined) return previous
-  return ladder(listed)
-}
-
-/** The input modalities a listing declares, filtered to what pi-ai accepts. */
-export function inputFromListing(raw) {
-  const declared = raw?.modalities?.input ?? raw?.input_modalities ?? raw?.input
-  if (!Array.isArray(declared)) return undefined
-  const usable = MODALITIES.filter((modality) => declared.includes(modality))
-  return usable.length === 0 ? undefined : usable
-}
-
-/** Structural equality for JSON-shaped values: key order does not matter. */
-export function sameJson(a, b) {
-  return stable(a) === stable(b)
-}
-
-function stable(value) {
-  if (Array.isArray(value)) return `[${value.map((item) => stable(item)).join(',')}]`
-  if (value !== null && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`
-  }
-  return JSON.stringify(value)
-}
-
-/**
- * Map one route's listing onto its full `models` array.
- * @param profile - the provider profile from the settings document.
- * @param rows - `{ id, raw }` rows in endpoint order.
- * @param previous - the models currently configured for this route.
- * @param options - plugin options.
- * @returns the models array to store.
- */
-export function mapRoute(profile, rows, previous, options) {
-  const byId = new Map()
-  for (const model of Array.isArray(previous) ? previous : []) {
-    if (model !== null && typeof model === 'object' && typeof model.id === 'string') byId.set(model.id, model)
-  }
-  const seen = new Set()
-  const next = []
-  for (const { id, raw } of rows) {
-    if (seen.has(id) || !isChatEntry(raw)) continue
-    seen.add(id)
-    const old = byId.get(id)
-    const entry = old === undefined ? { id } : { ...old, id }
-    const displayName = text(old?.name, raw?.name, raw?.display_name)
-    if (displayName !== undefined) entry.name = displayName
-    const contextWindow = positive(raw?.context_window, raw?.contextWindow, raw?.max_input_tokens, raw?.context_length, raw?.limit?.context, old?.contextWindow)
-    if (contextWindow !== undefined) entry.contextWindow = contextWindow
-    const maxTokens = positive(raw?.max_output_tokens, raw?.maxOutputTokens, raw?.max_tokens, raw?.maxTokens, raw?.limit?.output, raw?.top_provider?.max_completion_tokens, old?.maxTokens)
-    if (maxTokens !== undefined) entry.maxTokens = maxTokens
-    entry.input = inputFromListing(raw) ?? (Array.isArray(old?.input) && old.input.length > 0 ? [...old.input] : undefined) ?? [...options.newModelInput]
-    const efforts = mergeLadder(levelsFromListing(raw, options.includeOffLevel), old?.reasoningEfforts)
-    // DSH rejects ladders with no level beyond off.
-    if (efforts !== undefined) entry.reasoningEfforts = efforts && Object.keys(efforts).every((key) => key === 'off') ? false : efforts
-    if (old?.compat !== undefined) entry.compat = old.compat
-    next.push(entry)
-  }
-  if (options.replace === false) {
-    for (const [id, old] of byId) if (!seen.has(id)) next.push(old)
-  }
-  return next
-}
-
-/** Whether a route should be read at all. */
-export function isSyncable(profile, options) {
-  if (profile === null || typeof profile !== 'object') return false
-  const api = profile.api ?? 'openai-completions'
-  if (!options.protocol.includes(api)) return false
-  return listingUrl(profile) !== undefined
-}
-
-/** The route ids the plugin reads, honouring an explicit allowlist. */
-export function routeIds(providers, options) {
-  const entries = Object.entries(providers ?? {}).filter(([, profile]) => isSyncable(profile, options))
-  const ids = entries.map(([id]) => id)
-  return options.providers.length === 0 ? ids : ids.filter((id) => options.providers.includes(id))
-}
-
-/**
- * Compute the settings ops that make every route equal to its listing.
- * @param providers - the raw `providers` dict from the settings document.
- * @param listings - `route → rows`, only for routes whose fetch succeeded.
- * @param options - plugin options.
- * @returns the path ops and a per-route report.
- */
-export function planSync(providers, listings, options) {
-  const ops = []
-  const report = []
-  for (const providerId of routeIds(providers, options)) {
-    const rows = listings.get(providerId)
-    if (rows === undefined) continue
-    const profile = providers[providerId]
-    const current = Array.isArray(profile.models) ? profile.models : []
-    const next = mapRoute(profile, rows, current, options)
-    const added = next.filter((model) => !current.some((old) => old?.id === model.id)).map((model) => model.id)
-    const removed = options.replace === false ? [] : current.filter((model) => !next.some((item) => item.id === model?.id)).map((model) => model?.id)
-    const changed = !sameJson(current, next)
-    if (changed) ops.push({ op: 'set', path: ['providers', providerId, 'models'], value: next })
-    report.push({ providerId, total: next.length, added, removed, changed })
-  }
-  return { ops, report }
-}
+class ListingError extends Error {}
 
 /** Read one route's listing. @throws when the endpoint refuses, fails, or lists nothing usable. */
 export async function fetchListing(profile, key, options) {
@@ -275,18 +69,10 @@ export async function fetchListing(profile, key, options) {
     if (key !== undefined) headers.set('x-api-key', key)
   } else if (key !== undefined) headers.set('authorization', `Bearer ${key}`)
   const response = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(options.timeoutMs) })
-  if (!response.ok) throw new ListingError(url, `answered ${response.status}`)
+  if (!response.ok) throw new ListingError(`answered ${response.status}`)
   const rows = parseListing(await response.json())
-  if (rows.length === 0) throw new ListingError(url, 'listed no models')
+  if (rows.length === 0) throw new ListingError('listed no models')
   return { url, rows }
-}
-
-/** Build the effective options from the loader entry config. */
-export function resolveOptions(config = {}) {
-  const options = { ...DEFAULTS, ...config }
-  options.providers = Array.isArray(config.providers) ? config.providers : []
-  options.protocol = Array.isArray(config.protocol) && config.protocol.length > 0 ? config.protocol : [...LISTABLE_PROTOCOLS]
-  return options
 }
 
 // The optional CLI writes only this command file. Absence means standalone mode.
@@ -371,18 +157,17 @@ export function apply(ctx, config = {}) {
         const { rows } = await fetchListing(route, await resolveKey(route), options)
         listings.set(id, rows)
       } catch (error) {
-        const reason = error instanceof ListingError ? error.reason : error?.name === 'TimeoutError' ? 'timeout' : 'listing failed'
+        const reason = error instanceof ListingError ? error.message : error?.name === 'TimeoutError' ? 'timeout' : 'listing failed'
         failures.push(`${id}: ${reason}`)
       }
     }))
     // A reload, pause or cancelled request during a fetch invalidates the plan.
     const control = readControl(controlPath)
     if (disposed || settings !== service || !control.enabled || (requestAt && control.requestedAt !== requestAt)) return
-    const { ops, report } = planSync(providers, listings, options)
+    const { ops, report, suspect = [] } = planSync(providers, listings, options)
     const result = { requestAt, changed: false, routes: report, failures }
-    const suspect = report.filter((row) => row.total * 2 < (providers[row.providerId].models?.length ?? 0))
     if (suspect.length) {
-      result.suspect = suspect.map((row) => row.providerId)
+      result.suspect = suspect
       ctx.logger.warn('model-list-sync: large drop on %s; kept all lists', result.suspect.join(', '))
     } else if (ops.length) {
       try {
@@ -435,7 +220,7 @@ export function apply(ctx, config = {}) {
     if (Number.isFinite(minutes) && minutes > 0) {
       outside(() => tctx.interval(() => schedule(0, true), Math.round(minutes * 60_000)))
     }
-    // No Go daemon: accept one explicit request even if the periodic pass is off.
+    // Accept one explicit request even if the periodic pass is off.
     outside(() => tctx.interval(() => {
       const { enabled, requestedAt } = readControl(controlPath)
       if (enabled && requestedAt && requestedAt !== handled && !running) schedule(0, true)

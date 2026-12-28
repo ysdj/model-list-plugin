@@ -28,11 +28,11 @@ dsh plugin --profile web add https://github.com/ysdj/model-list-plugin
 
 **只有 `dsh-model-list-sync` 写入 DSH 模型。** 启动时、模型设置变更后（60 秒节流）及每 30 分钟，插件读取各条符合条件的 OpenAI Completions、Responses 或 Anthropic Messages 路由。只经 Settings 更新 `llm-pi-ai.providers.<route>.models`，保留手改名称和 `compat`。失败或空列表保留该路由；任一路由不足原数一半则整轮不写。`replace: false` 可保留未列出的模型。
 
-### Optional Go CLI · 可选 Go 命令
+### Rust CLI · Rust 命令
 
-The Go `dsh` target is off by default, including on upgrades. `install` adds the package or adopts an existing installation. `enable` resumes and requests a pass; `--defer` resumes without waiting. `sync` waits up to 25 seconds for the running bundle. `disable` pauses it; `uninstall --host dsh` removes only this bundle. Both keep the last lists. No DSH hook, separate daemon or Go model projection is needed.
+The Rust `dsh` target is off by default, including on upgrades. `install` adds the package or adopts an existing installation. `enable` resumes and requests a pass; `--defer` resumes without waiting. `sync` waits up to 25 seconds for the running bundle. `disable` pauses it; `uninstall --host dsh` removes only this bundle. Both keep the last lists. No DSH hook, separate daemon or CLI model projection is needed.
 
-Go 的 `dsh` 目标默认关闭，升级也不会自动打开。`install` 安装或接管已有包；`enable` 恢复并请求同步，配合 `--defer` 可不等同步；`sync` 等待运行中插件的回执，最长 25 秒。`disable` 暂停同步，`uninstall --host dsh` 仅卸载该包，二者均保留最后的列表。无需 DSH 钩子、独立守护进程或 Go 投影。
+Rust 的 `dsh` 目标默认关闭，升级也不会自动打开。`install` 安装或接管已有包；`enable` 恢复并请求同步，配合 `--defer` 可不等同步；`sync` 等待运行中插件的回执，最长 25 秒。`disable` 暂停同步，`uninstall --host dsh` 仅卸载该包，二者均保留最后的列表。无需 DSH 钩子、独立守护进程或 CLI 投影。
 
 ```sh
 model-list-plugin install --host dsh

@@ -5,20 +5,26 @@ on:
   pull_request:
 
 jobs:
-  go-test:
+  rust-test:
     strategy:
       matrix:
         os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version: '1.24'
-          cache: true
-      - run: go test ./...
-      - run: go vet ./...
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
       - run: npm --prefix plugins/model-list-plugin/dsh test
+      - name: Run the packaged CLI on Windows
+        if: runner.os == 'Windows'
+        run: ./plugins/model-list-plugin/bin/model-list-plugin.exe help
+      - name: Run the packaged CLI on macOS
+        if: runner.os == 'macOS'
+        run: ./plugins/model-list-plugin/bin/model-list-plugin help

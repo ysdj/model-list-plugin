@@ -121,15 +121,15 @@ thinking availability and image support the file states.
 
 ## DSH ownership and migration · DSH 写入归属与迁移
 
-**One writer.** The `dsh-model-list-sync` bundle alone updates `llm-pi-ai.providers.<route>.models` via revision-checked Settings operations. Never project models from Go, edit the profile YAML in the plugin, or put the patch in a Go rollback. Exit the HMR transaction before timers and Settings writes. Preserve local `name` and `compat`; keep failed routes, and veto the batch below half. Do not log raw service errors, URLs or keys.
+**One writer.** The `dsh-model-list-sync` bundle alone updates `llm-pi-ai.providers.<route>.models` via revision-checked Settings operations. Never project DSH models from the native CLI, edit the profile YAML in the plugin, or put the patch in a CLI rollback. Exit the HMR transaction before timers and Settings writes. Preserve local `name` and `compat`; keep failed routes, and veto the batch below half. Do not log raw service errors, URLs or keys.
 
-**唯一写入方。** 仅 `dsh-model-list-sync` 通过带版本校验的 Settings 操作更新 `llm-pi-ai.providers.<route>.models`。禁止 Go 直接投影、插件改写 profile YAML 或 Go 回滚整个补丁。创建定时器与写设置前退出 HMR 事务。保留用户 `name`、`compat`，失败路由不写，任一路由不足一半则整批不写。不得记录原始服务异常、URL 或密钥。
+**唯一写入方。** 仅 `dsh-model-list-sync` 通过带版本校验的 Settings 操作更新 `llm-pi-ai.providers.<route>.models`。禁止原生 CLI 直接投影、插件改写 profile YAML 或 CLI 回滚整个补丁。创建定时器与写设置前退出 HMR 事务。保留用户 `name`、`compat`，失败路由不写，任一路由不足一半则整批不写。不得记录原始服务异常、URL 或密钥。
 
-**Lifecycle.** The Go `dsh` switch is opt-in on new and migrated configurations; the standalone bundle defaults on. Back up and remove a legacy `model-list-sync` insert before selecting the package. `install/enable/disable/sync/status/uninstall --host dsh` control the bundle, never a second sync loop. Only accept the matching request, writer and profile as an acknowledgement. Each target needs its own timeout, rollback and error; never wrap batch enable in a global rollback.
+**Lifecycle.** The Rust `dsh` switch is opt-in on new and migrated configurations; the standalone bundle defaults on. Back up and remove a legacy `model-list-sync` insert before selecting the package. `install/enable/disable/sync/status/uninstall --host dsh` control the bundle, never a second sync loop. Only accept the matching request, writer and profile as an acknowledgement. Each target needs its own timeout, rollback and error; never wrap batch enable in a global rollback.
 
-**生命周期。** Go 的 `dsh` 开关在新旧配置中均默认关闭，独立 bundle 默认启用。选包前备份并移除旧 `model-list-sync` 插入项。`install/enable/disable/sync/status/uninstall --host dsh` 管理同一插件，不启动第二套同步。仅接受匹配请求、写入方和 profile 的回执。各目标独立超时、回滚和记录错误，批量启用不得套全局回滚。
+**生命周期。** Rust 的 `dsh` 开关在新旧配置中均默认关闭，独立 bundle 默认启用。选包前备份并移除旧 `model-list-sync` 插入项。`install/enable/disable/sync/status/uninstall --host dsh` 管理同一插件，不启动第二套同步。仅接受匹配请求、写入方和 profile 的回执。各目标独立超时、回滚和记录错误，批量启用不得套全局回滚。
 
-**Verify / 验证：** `go test ./...`, `go vet ./...`, `npm --prefix plugins/model-list-plugin/dsh test`. Check `sources.dsh.writer` and the last report on `web`; a selected bundle alone does not prove it ran. 检查 `web` 下的写入方和最近回执；仅选中组合包不能证明运行成功。
+**Verify / 验证：** `cargo test --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `npm --prefix plugins/model-list-plugin/dsh test`. Check `sources.dsh.writer` and the last report on `web`; a selected bundle alone does not prove it ran. 检查 `web` 下的写入方和最近回执；仅选中组合包不能证明运行成功。
 
 ## Windows and the desktop app
 
@@ -152,36 +152,24 @@ thinking availability and image support the file states.
 
 ## Building the shipped binaries
 
-The marketplace ships both executables and both are committed:
+The marketplace ships a macOS universal executable and Windows x64 executable, both committed under `plugins/model-list-plugin/bin`. Rust is the only CLI implementation.
 
 ```sh
-go build -trimpath -ldflags="-s -w" -o plugins/model-list-plugin/bin/model-list-plugin.exe .
+cargo fmt --all --check
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo build --release --locked --target aarch64-apple-darwin
+cargo build --release --locked --target x86_64-apple-darwin
+cargo build --release --locked --target x86_64-pc-windows-msvc
 ```
 
-The macOS binary is a universal Mach-O (x86_64 + arm64).  `lipo` is not present
-on the Windows checkout, so build both slices and assemble the fat header:
-
-```sh
-GOOS=darwin GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/mac_amd64 .
-GOOS=darwin GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/mac_arm64 .
-# then write a 0xcafebabe fat header with 16 KiB aligned slices
-```
-
-Read the slice `cputype`/`cpusubtype` little endian from each Mach-O; reading
-them big endian produces a file `file(1)` cannot name.  Verify with
-`file plugins/model-list-plugin/bin/model-list-plugin`, which must report both
-architectures.
+Combine the two Mach-O slices into a 16 KiB-aligned universal binary. Build Windows with MSVC or cross-compile with `cargo xwin build --release --locked --target x86_64-pc-windows-msvc`. Rebuild the DSH WebAssembly module and Node bindings as described in README.md when changing `dsh-core`. Verify with `file plugins/model-list-plugin/bin/model-list-plugin`, which must report both architectures, and run the Windows executable in CI.
 
 ## Version bumps
 
-Six files carry the version and a release must move all of them:
-`store.go` (`const version`), `plugins/model-list-plugin/.claude-plugin/plugin.json`,
-`plugins/model-list-plugin/.codex-plugin/plugin.json`, `plugins/model-list-plugin/pi/package.json`,
-`plugins/model-list-plugin/dsh/package.json`, and the repository-root `package.json` DSH install facade.
-The root and nested DSH manifests must stay in sync. The Codex manifest is easy to miss because it lives
-in its own hidden directory, and the pi package version is what a `pi install` pinned to a tag reports.
+A CLI release updates the Cargo package version in `Cargo.toml`, and these five manifests together: `plugins/model-list-plugin/.claude-plugin/plugin.json`, `plugins/model-list-plugin/.codex-plugin/plugin.json`, `plugins/model-list-plugin/pi/package.json`, `plugins/model-list-plugin/dsh/package.json`, and the repository-root `package.json` DSH install facade. The root and nested DSH manifests must stay in sync. The Codex manifest is easy to miss because it lives in its own hidden directory, and the pi package version is what a `pi install` pinned to a tag reports.
 
-发布时同步更新以上六处版本号。Go 源码有改动时，重新生成并提交 macOS 通用版（两种架构，16 KiB 对齐）和 Windows x64 两个二进制文件。
+发布时同步更新 Cargo 和五份分发清单，提交 macOS 通用版（16 KiB 对齐）和 Windows x64 可执行文件。
 
 ## Scratch paths and tools
 
