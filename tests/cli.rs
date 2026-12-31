@@ -83,6 +83,20 @@ impl Client {
     fn claude(&self, base: &str) {
         self.write("claude/settings.json",json!({"env":{"ANTHROPIC_BASE_URL":base,"ANTHROPIC_API_KEY":"fixture-key"},"modelPicker":{"prior":true},"modelSettings":{"local":{"keep":true}},"theme":"dark"}));
     }
+    fn claude_desktop_gateway(&self, base: &str, key: &str) {
+        let config = json!({"inferenceGatewayBaseUrl":base,"inferenceGatewayApiKey":key,"inferenceGatewayAuthScheme":"x-api-key"});
+        for root in [
+            "local/Claude-3p/configLibrary",
+            "Library/Application Support/Claude-3p/configLibrary",
+            ".config/Claude-3p/configLibrary",
+        ] {
+            self.write(
+                &format!("{root}/_meta.json"),
+                json!({"appliedId":"applied"}),
+            );
+            self.write(&format!("{root}/applied.json"), config.clone());
+        }
+    }
     fn dsh(&self) {
         self.write("dsh/profiles/web/package.json",json!({"dependencies":{"dsh-model-list-sync":"*"},"dsh":{"profile":{"bundles":["dsh-model-list-sync"]}}}));
     }
@@ -345,6 +359,51 @@ fn claude_session_credentials_work_when_settings_have_no_gateway_fields() {
         c.read("claude/settings.json")["modelPicker"]["options"][0]["model"],
         "claude-mythos-abcdef"
     );
+}
+#[test]
+fn claude_hook_reads_the_desktop_key_when_the_session_inherits_its_gateway() {
+    let c = Client::new();
+    let (url, requests) = server(vec![(200, listing())]);
+    c.claude_desktop_gateway(&url, "desktop-key");
+    c.write("claude/settings.json", json!({"theme":"dark"}));
+    c.write(
+        "plugin/state.json",
+        json!({"lastUpdateCheckAtByHost":{"claude":"2099-01-01T00:00:00Z"}}),
+    );
+    let output = c
+        .command("hook --host claude --force")
+        .env("ANTHROPIC_BASE_URL", &url)
+        .output()
+        .unwrap();
+    success(output);
+    let requests = requests.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("x-api-key: desktop-key"));
+    assert_eq!(c.read("plugin/state.json")["modelIds"], json!(["remote"]));
+    assert_eq!(
+        c.read("claude/settings.json")["modelPicker"]["options"][0]["model"],
+        "claude-mythos-abcdef"
+    );
+}
+#[test]
+fn claude_desktop_key_never_reaches_another_inherited_gateway() {
+    let c = Client::new();
+    c.claude_desktop_gateway("http://desktop.invalid", "desktop-key");
+    c.write("claude/settings.json", json!({"theme":"dark"}));
+    let out = c
+        .command("enable --host claude")
+        .env("ANTHROPIC_BASE_URL", "http://other.invalid")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("no gateway key reached this hook"),
+        "{stderr}"
+    );
+    let settings = c.read("claude/settings.json");
+    assert_eq!(settings["theme"], "dark");
+    assert!(settings.get("modelPicker").is_none());
 }
 #[test]
 fn pi_force_uses_login_without_copying_keys() {

@@ -264,6 +264,15 @@ struct Desktop {
     scheme: String,
     sealed: bool,
 }
+#[derive(Default)]
+struct ClaudeSession {
+    configured_base: String,
+    settings_token: String,
+    settings_key: String,
+    inherited_base: String,
+    inherited_token: String,
+    inherited_key: String,
+}
 fn desktop_dirs() -> Vec<std::path::PathBuf> {
     let home = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
@@ -342,16 +351,36 @@ fn desktop_gateway() -> Desktop {
 }
 fn claude(path: &Path) -> Result<(Provider, String)> {
     let config = read_json(path).context("could not read Claude Code settings.json")?;
-    let configured = path_string(&config["env"], "ANTHROPIC_BASE_URL");
-    let inherited = env::var("ANTHROPIC_BASE_URL").unwrap_or_default();
-    let desktop = if configured.trim().is_empty() && inherited.trim().is_empty() {
-        desktop_gateway()
+    let desktop = desktop_gateway();
+    claude_provider(
+        &desktop,
+        ClaudeSession {
+            configured_base: path_string(&config["env"], "ANTHROPIC_BASE_URL"),
+            settings_token: path_string(&config["env"], "ANTHROPIC_AUTH_TOKEN"),
+            settings_key: path_string(&config["env"], "ANTHROPIC_API_KEY"),
+            inherited_base: env::var("ANTHROPIC_BASE_URL").unwrap_or_default(),
+            inherited_token: env::var("ANTHROPIC_AUTH_TOKEN").unwrap_or_default(),
+            inherited_key: env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
+        },
+    )
+}
+fn claude_provider(desktop: &Desktop, session: ClaudeSession) -> Result<(Provider, String)> {
+    let configured = session.configured_base.trim();
+    let inherited = session.inherited_base.trim();
+    // A session Claude Desktop starts inherits ANTHROPIC_BASE_URL from the app,
+    // while the key the app holds stays in the app's own deployment
+    // configuration, sealed when the operating system can seal it. Read that
+    // configuration even when the session names its endpoint, and offer the
+    // app's key only to the endpoint it belongs to.
+    let explicit = first([configured, inherited]);
+    let base = if explicit.is_empty() {
+        desktop.base.trim().to_owned()
     } else {
-        Desktop::default()
+        explicit
     };
-    let named = first([configured.as_str(), desktop.base.as_str()]);
-    let base = first([named.as_str(), inherited.as_str()]);
-    let trusts_inherited = trusts_inherited_credentials(&base, &inherited);
+    let desktop_matches =
+        !desktop.base.trim().is_empty() && endpoint_root(&base) == endpoint_root(&desktop.base);
+    let trusts_inherited = trusts_inherited_credentials(&base, inherited);
     let mut p = Provider {
         base_url: base,
         kind: "anthropic".into(),
@@ -360,34 +389,28 @@ fn claude(path: &Path) -> Result<(Provider, String)> {
     };
     add(
         &mut p.credentials,
-        path_string(&config["env"], "ANTHROPIC_AUTH_TOKEN"),
+        session.settings_token,
         "anthropic-token",
     );
-    add(
-        &mut p.credentials,
-        path_string(&config["env"], "ANTHROPIC_API_KEY"),
-        "x-api-key",
-    );
+    add(&mut p.credentials, session.settings_key, "x-api-key");
     let desktop_mode = if desktop.scheme.to_lowercase().contains("bearer") {
         "anthropic-token"
     } else {
         "x-api-key"
     };
-    add(&mut p.credentials, desktop.key, desktop_mode);
+    if desktop_matches {
+        add(&mut p.credentials, desktop.key.clone(), desktop_mode);
+    }
     if trusts_inherited {
         add(
             &mut p.credentials,
-            env::var("ANTHROPIC_AUTH_TOKEN").unwrap_or_default(),
+            session.inherited_token,
             "anthropic-token",
         );
-        add(
-            &mut p.credentials,
-            env::var("ANTHROPIC_API_KEY").unwrap_or_default(),
-            "x-api-key",
-        );
+        add(&mut p.credentials, session.inherited_key, "x-api-key");
     }
     let Some(cred) = p.credentials.first() else {
-        if desktop.sealed {
+        if desktop_matches && desktop.sealed {
             bail!(
                 "the Claude Desktop app holds the gateway key sealed, so this hook cannot read it; give the hook a key of its own in Claude Code settings.json"
             );
@@ -426,5 +449,131 @@ mod tests {
             "https://shell.example/"
         ));
         assert!(!trusts_inherited_credentials("", "https://shell.example/"));
+    }
+    fn desktop(base: &str, key: &str) -> Desktop {
+        Desktop {
+            base: base.into(),
+            key: key.into(),
+            scheme: "x-api-key".into(),
+            sealed: false,
+        }
+    }
+    #[test]
+    fn desktop_key_follows_a_session_that_inherits_its_gateway() {
+        let (p, key) = claude_provider(
+            &desktop("https://gateway.example", "app-key"),
+            ClaudeSession {
+                inherited_base: "https://gateway.example/v1/".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p.base_url, "https://gateway.example/v1/");
+        assert_eq!(key, "app-key");
+        assert_eq!(p.auth_mode, "x-api-key");
+        let bearer = Desktop {
+            scheme: "bearer".into(),
+            ..desktop("https://gateway.example", "app-key")
+        };
+        let (p, key) = claude_provider(
+            &bearer,
+            ClaudeSession {
+                inherited_base: "https://gateway.example/v1/".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(key, "app-key");
+        assert_eq!(p.auth_mode, "anthropic-token");
+    }
+    #[test]
+    fn desktop_key_is_never_offered_to_another_gateway() {
+        let error = claude_provider(
+            &desktop("https://gateway.example", "app-key"),
+            ClaudeSession {
+                inherited_base: "https://other.example".into(),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            error.contains("no gateway key reached this hook"),
+            "{error}"
+        );
+        let (p, key) = claude_provider(
+            &desktop("https://gateway.example", "app-key"),
+            ClaudeSession {
+                inherited_base: "https://other.example".into(),
+                inherited_key: "session-key".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(p.base_url, "https://other.example");
+        assert_eq!(key, "session-key");
+        assert_eq!(p.credentials.len(), 1);
+    }
+    #[test]
+    fn sealed_desktop_key_is_only_blamed_for_its_own_gateway() {
+        let sealed = Desktop {
+            key: String::new(),
+            sealed: true,
+            ..desktop("https://gateway.example", "")
+        };
+        let error = claude_provider(
+            &sealed,
+            ClaudeSession {
+                inherited_base: "https://gateway.example".into(),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("sealed"), "{error}");
+        let error = claude_provider(
+            &sealed,
+            ClaudeSession {
+                inherited_base: "https://other.example".into(),
+                ..Default::default()
+            },
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            error.contains("no gateway key reached this hook"),
+            "{error}"
+        );
+    }
+    #[test]
+    fn settings_key_precedes_the_desktop_key_and_session_key_follows() {
+        let (p, key) = claude_provider(
+            &desktop("https://gateway.example/v1", "app-key"),
+            ClaudeSession {
+                configured_base: "https://gateway.example".into(),
+                settings_key: "settings-key".into(),
+                inherited_base: "https://gateway.example".into(),
+                inherited_token: "session-token".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(key, "settings-key");
+        let credentials: Vec<_> = p
+            .credentials
+            .iter()
+            .map(|c| (c.value.as_str(), c.mode.as_str()))
+            .collect();
+        assert_eq!(
+            credentials,
+            vec![
+                ("settings-key", "x-api-key"),
+                ("app-key", "x-api-key"),
+                ("session-token", "anthropic-token"),
+            ]
+        );
     }
 }

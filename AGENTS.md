@@ -48,6 +48,23 @@ printf '{"type":"control_request","request_id":"c","request":{"subtype":"get_con
 different situation than the app's.  `modelUsage.contextWindow` in `-p` output
 is a different number and did not track this fix; do not use it as evidence.
 
+## A session the app starts inherits its gateway URL, not its key
+
+**Symptom.** A model the gateway publishes at 500K still shows `x / 200K` in a
+Claude Desktop session, and `status` reports `no gateway key reached this hook`
+with `lastSyncAt` stuck at an old date.
+
+**Cause.** The app exports `ANTHROPIC_BASE_URL` to the CLI it starts, while
+`inferenceGatewayApiKey` stays sealed in its applied configuration
+(`Claude-3p/configLibrary/<id>.json`).  The hook is a child of that CLI and
+inherits the URL only.  Skipping the app's configuration whenever the session
+named a URL left the hook with no key, so the picker stayed on the last
+projection and every model added since was unrecognised (200K).
+
+**Rule.** Read the app's deployment configuration even when the session names
+a base URL, and offer the app's key only to the endpoint it belongs to (same
+`endpoint_root`).  A session on another gateway keeps its own key.
+
 ## Two client states, two statements
 
 **Rule.** The plugin's effect is stated per state, and neither state implies
