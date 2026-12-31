@@ -325,6 +325,27 @@ fn claude_endpoint_scopes_session_key_and_preserves_user_edits() {
         300000
     );
 }
+
+#[test]
+fn claude_session_credentials_work_when_settings_have_no_gateway_fields() {
+    let c = Client::new();
+    let (url, requests) = server(vec![(200, listing())]);
+    c.write("claude/settings.json", json!({"theme":"dark"}));
+    let output = c
+        .command("enable --host claude")
+        .env("ANTHROPIC_BASE_URL", &url)
+        .env("ANTHROPIC_API_KEY", "session-key")
+        .output()
+        .unwrap();
+    success(output);
+    let requests = requests.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("x-api-key: session-key"));
+    assert_eq!(
+        c.read("claude/settings.json")["modelPicker"]["options"][0]["model"],
+        "claude-mythos-abcdef"
+    );
+}
 #[test]
 fn pi_force_uses_login_without_copying_keys() {
     let c = Client::new();

@@ -4,6 +4,8 @@ use base64::{
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
 
+const DESKTOP_SECRET_PREFIX: &str = "anthropic.claude.crossProfileSecret.v1:";
+
 pub fn payload(value: &str) -> Result<Vec<u8>> {
     let mut encoded = value
         .trim()
@@ -66,18 +68,22 @@ pub fn unseal(raw: &[u8]) -> Result<String> {
 #[cfg(windows)]
 pub fn unseal(raw: &[u8]) -> Result<String> {
     use windows_sys::Win32::{
-        Foundation::LocalFree,
+        Foundation::{GetLastError, LocalFree},
         Security::Cryptography::{
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
         },
     };
-    let body = raw.strip_prefix(b"v10").unwrap_or(raw);
-    if body.is_empty() {
+    if raw.is_empty() {
         bail!("sealed value is empty")
     }
     let input = CRYPT_INTEGER_BLOB {
-        cbData: body.len() as u32,
-        pbData: body.as_ptr() as *mut u8,
+        cbData: raw.len() as u32,
+        pbData: raw.as_ptr() as *mut u8,
+    };
+    let mut entropy_bytes = b"anthropic.claude.crossProfileSecret.v1".to_vec();
+    let entropy = CRYPT_INTEGER_BLOB {
+        cbData: entropy_bytes.len() as u32,
+        pbData: entropy_bytes.as_mut_ptr(),
     };
     let mut output = CRYPT_INTEGER_BLOB {
         cbData: 0,
@@ -88,7 +94,7 @@ pub fn unseal(raw: &[u8]) -> Result<String> {
         CryptUnprotectData(
             &input,
             std::ptr::null_mut(),
-            std::ptr::null(),
+            &entropy,
             std::ptr::null(),
             std::ptr::null(),
             CRYPTPROTECT_UI_FORBIDDEN,
@@ -96,7 +102,8 @@ pub fn unseal(raw: &[u8]) -> Result<String> {
         )
     };
     if ok == 0 {
-        bail!("the operating system could not open this sealed value")
+        let code = unsafe { GetLastError() };
+        bail!("Claude Desktop DPAPI unseal failed (Windows error {code})")
     }
     if output.pbData.is_null() {
         bail!("sealed value is empty");
@@ -110,13 +117,28 @@ pub fn unseal(raw: &[u8]) -> Result<String> {
 pub fn unseal(_raw: &[u8]) -> Result<String> {
     bail!("this platform's key store cannot be read from a hook")
 }
-pub fn open(value: &str) -> Result<String> {
+pub fn open(value: &str, key: &str) -> Result<String> {
     let raw = payload(value)?;
-    let value = unseal(&raw)?;
+    let plaintext = unseal(&raw)?;
+    opened_value(&plaintext, key)
+}
+fn opened_value(plaintext: &str, key: &str) -> Result<String> {
+    let json = plaintext
+        .strip_prefix(DESKTOP_SECRET_PREFIX)
+        .context("sealed credential has an unknown envelope")?;
+    let envelope: serde_json::Value =
+        serde_json::from_str(json).context("sealed credential envelope is not valid JSON")?;
+    let config_library = &envelope["configLibrary"];
+    if config_library["key"].as_str() != Some(key) {
+        bail!("sealed credential belongs to another configuration field")
+    }
+    let value = config_library["value"]
+        .as_str()
+        .context("sealed credential has no string value")?;
     if value.is_empty() {
         bail!("the sealed value could not be opened")
     }
-    Ok(value)
+    Ok(value.to_owned())
 }
 #[cfg(test)]
 mod tests {
@@ -128,5 +150,65 @@ mod tests {
     #[test]
     fn invalid_payload_fails_closed() {
         assert!(payload("__sealed__:v1:not valid").is_err())
+    }
+    #[test]
+    fn desktop_envelope_requires_the_matching_field() {
+        let plain = format!(
+            "{DESKTOP_SECRET_PREFIX}{{\"configLibrary\":{{\"key\":\"inferenceGatewayApiKey\",\"value\":\"gateway-key\"}}}}"
+        );
+        assert_eq!(
+            opened_value(&plain, "inferenceGatewayApiKey").unwrap(),
+            "gateway-key"
+        );
+        assert!(opened_value(&plain, "anotherField").is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_opens_claude_desktop_dpapi_envelope_with_its_entropy() {
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::Cryptography::{
+                CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
+            },
+        };
+        let plaintext = format!(
+            "{DESKTOP_SECRET_PREFIX}{{\"configLibrary\":{{\"key\":\"inferenceGatewayApiKey\",\"value\":\"synthetic-test-key\"}}}}"
+        );
+        let mut input_bytes = plaintext.into_bytes();
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: input_bytes.len() as u32,
+            pbData: input_bytes.as_mut_ptr(),
+        };
+        let mut entropy_bytes = b"anthropic.claude.crossProfileSecret.v1".to_vec();
+        let entropy = CRYPT_INTEGER_BLOB {
+            cbData: entropy_bytes.len() as u32,
+            pbData: entropy_bytes.as_mut_ptr(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: std::ptr::null_mut(),
+        };
+        // SAFETY: DPAPI receives live input and entropy slices and an initialized output blob.
+        let ok = unsafe {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                &entropy,
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        assert_ne!(ok, 0);
+        let encrypted =
+            unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
+        unsafe { LocalFree(output.pbData.cast()) };
+        let sealed = format!("__sealed__:v1:{}", STANDARD.encode(encrypted));
+        assert_eq!(
+            open(&sealed, "inferenceGatewayApiKey").unwrap(),
+            "synthetic-test-key"
+        );
+        assert!(open(&sealed, "anotherField").is_err());
     }
 }

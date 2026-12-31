@@ -25,6 +25,10 @@ fn add(out: &mut Vec<Credential>, value: impl Into<String>, mode: &str) {
 fn path_string(v: &Value, k: &str) -> String {
     v[k].as_str().unwrap_or("").trim().to_owned()
 }
+fn trusts_inherited_credentials(base: &str, inherited: &str) -> bool {
+    !base.is_empty()
+        && (inherited.trim().is_empty() || endpoint_root(inherited) == endpoint_root(base))
+}
 
 #[derive(serde::Deserialize, Default, Clone)]
 struct CodexDoc {
@@ -321,7 +325,7 @@ fn desktop_gateway() -> Desktop {
             let raw = path_string(&v, "inferenceGatewayApiKey");
             let sealed = raw.starts_with("__sealed__:");
             let key = if sealed {
-                crate::sealed::open(&raw).unwrap_or_default()
+                crate::sealed::open(&raw, "inferenceGatewayApiKey").unwrap_or_default()
             } else {
                 raw
             };
@@ -347,6 +351,7 @@ fn claude(path: &Path) -> Result<(Provider, String)> {
     };
     let named = first([configured.as_str(), desktop.base.as_str()]);
     let base = first([named.as_str(), inherited.as_str()]);
+    let trusts_inherited = trusts_inherited_credentials(&base, &inherited);
     let mut p = Provider {
         base_url: base,
         kind: "anthropic".into(),
@@ -369,9 +374,7 @@ fn claude(path: &Path) -> Result<(Provider, String)> {
         "x-api-key"
     };
     add(&mut p.credentials, desktop.key, desktop_mode);
-    let trusts = !named.is_empty()
-        && (inherited.trim().is_empty() || endpoint_root(&inherited) == endpoint_root(&named));
-    if trusts {
+    if trusts_inherited {
         add(
             &mut p.credentials,
             env::var("ANTHROPIC_AUTH_TOKEN").unwrap_or_default(),
@@ -411,5 +414,17 @@ mod tests {
     #[test]
     fn endpoint_equivalence_ignores_v1() {
         assert_eq!(endpoint_root("https://a/v1/"), endpoint_root("https://a"))
+    }
+    #[test]
+    fn inherited_credentials_follow_the_resolved_endpoint() {
+        assert!(trusts_inherited_credentials(
+            "https://gateway.example/",
+            "https://gateway.example/v1/"
+        ));
+        assert!(!trusts_inherited_credentials(
+            "https://desktop.example/",
+            "https://shell.example/"
+        ));
+        assert!(!trusts_inherited_credentials("", "https://shell.example/"));
     }
 }

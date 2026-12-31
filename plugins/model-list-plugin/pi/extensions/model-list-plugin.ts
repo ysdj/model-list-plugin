@@ -33,7 +33,7 @@ export default function (pi: ExtensionAPI) {
     if (!current) return
     const next = ctx.modelRegistry.find(current.provider, current.id)
     if (!next) return
-    const fields = ['contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap'] as const
+    const fields = ['contextWindow', 'maxTokens', 'reasoning', 'input', 'thinkingLevelMap', 'compat'] as const
     if (fields.every(key => JSON.stringify(next[key]) === JSON.stringify(current[key]))) return
     const level = ctx.thinkingLevel
     if (await pi.setModel(next) && level && pi.getThinkingLevel() !== level) pi.setThinkingLevel(level)

@@ -1,4 +1,5 @@
 ---
+disable-model-invocation: true
 name: model-list-plugin
 description: Inspect or refresh the models and metadata from the API configured in pi, Codex or Claude Code.
 ---

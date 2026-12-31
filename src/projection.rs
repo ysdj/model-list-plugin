@@ -416,6 +416,11 @@ fn pi_entries(models: &[Model], api: &str, prior: Option<&Value>) -> Vec<Value> 
                 .get(m.id.as_str())
                 .map(|row| (*row).clone())
                 .unwrap_or_default();
+            let api = row
+                .get("api")
+                .and_then(Value::as_str)
+                .unwrap_or(api)
+                .to_owned();
             row.insert("id".into(), json!(m.id));
             row.insert("name".into(), json!(label(m)));
             let effective = if (1..100).contains(&m.effective_percent) {
@@ -493,6 +498,22 @@ fn pi_entries(models: &[Model], api: &str, prior: Option<&Value>) -> Vec<Value> 
                     .cloned()
                     .unwrap_or_default();
                 compat.insert("supportsReasoningEffort".into(), json!(true));
+                row.insert("compat".into(), Value::Object(compat));
+            }
+            if let Some(published) = m
+                .pi_compat
+                .as_ref()
+                .and_then(|compat| compat.get(&api))
+                .and_then(Value::as_object)
+            {
+                let mut compat = row
+                    .get("compat")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                for (key, value) in published {
+                    compat.entry(key.clone()).or_insert_with(|| value.clone());
+                }
                 row.insert("compat".into(), Value::Object(compat));
             }
             Value::Object(row)
@@ -687,6 +708,7 @@ mod tests {
         );
         assert_eq!(restored["env"]["keep"], "x");
     }
+
     #[test]
     fn pi_projection_reads_jsonc_and_keeps_other_provider_fields() {
         let loc = fixture();
@@ -721,6 +743,47 @@ mod tests {
         );
         assert_eq!(data["providers"]["other"]["models"][0]["id"], "leave");
         let _ = fs::remove_dir_all(loc.data.parent().unwrap());
+    }
+    #[test]
+    fn pi_projection_applies_catalog_compat_only_for_the_selected_api() {
+        let unpublished = [Model {
+            id: "m".into(),
+            ..Model::default()
+        }];
+        assert!(
+            pi_entries(&unpublished, "openai-responses", None)[0]
+                .get("compat")
+                .is_none()
+        );
+        let models = crate::catalog::normalize(
+            vec![crate::catalog::ModelRow {
+                id: "m".into(),
+                fields: json!({"pi_compat":{"openai-responses":{"supportsMidConvoSystemMessages":true}}}),
+            }],
+            vec![],
+        );
+        let rows = pi_entries(&models, "openai-responses", None);
+        assert_eq!(rows[0]["compat"]["supportsMidConvoSystemMessages"], true);
+        assert!(rows[0]["compat"].get("supportsReasoningEffort").is_none());
+        let prior = json!([{"id":"m","compat":{
+            "supportsMidConvoSystemMessages":false,"supportsStrictMode":true
+        }}]);
+        let rows = pi_entries(&models, "openai-responses", Some(&prior));
+        assert_eq!(rows[0]["compat"], prior[0]["compat"]);
+        for api in ["openai-completions", "anthropic-messages"] {
+            let rows = pi_entries(&models, api, None);
+            assert!(
+                rows[0]["compat"]
+                    .get("supportsMidConvoSystemMessages")
+                    .is_none()
+            );
+        }
+        let prior = json!([{"id":"m","api":"anthropic-messages"}]);
+        let rows = pi_entries(&models, "openai-responses", Some(&prior));
+        assert!(rows[0].get("compat").is_none());
+        let prior = json!([{"id":"m","api":"openai-responses"}]);
+        let rows = pi_entries(&models, "anthropic-messages", Some(&prior));
+        assert_eq!(rows[0]["compat"]["supportsMidConvoSystemMessages"], true);
     }
     #[test]
     fn codex_pointer_restore_keeps_comments_and_other_lines() {

@@ -49,6 +49,7 @@ pub struct Model {
     pub efforts: Option<Vec<String>>,
     pub inputs: Option<Vec<String>>,
     pub input_limits: Option<Value>,
+    pub pi_compat: Option<Value>,
     pub non_chat: bool,
 }
 #[derive(Clone, Debug)]
@@ -267,6 +268,9 @@ pub fn rows(v: &Value) -> Option<Vec<ModelRow>> {
 }
 pub(crate) fn read_model(m: &mut Model, v: &Value) {
     for p in objects(v) {
+        if m.pi_compat.is_none() && p["pi_compat"].is_object() {
+            m.pi_compat = Some(p["pi_compat"].clone());
+        }
         if m.label.is_empty() {
             m.label = field(p, &["display_name", "displayName", "label", "name"])
         }
